@@ -1,4 +1,6 @@
-import type { ExternalJog } from "./teleop";
+import type { ExternalJog, RobotDescriptor } from "./teleop";
+import { type WristAngles } from "./wrist-anatomy";
+import { type ArmQ } from "./arm-kinematics";
 export interface VrControllerFrame {
     position: [number, number, number] | null;
     orientation?: [number, number, number, number] | null;
@@ -21,9 +23,15 @@ export interface VrFrame {
     right?: VrControllerFrame | null;
     controls?: VrControls;
 }
+export interface Steps {
+    xy: number;
+    taskDeg: number;
+    wristDeg: number;
+}
 export interface VrMapResult {
     jog: ExternalJog | null;
     estop: boolean;
+    action: Record<string, number>;
 }
 export interface VrTuning {
     sensitivity?: number;
@@ -36,15 +44,45 @@ export declare class VrJogMapper {
     private estopPrev;
     private tuning;
     private gripperPos;
+    private measured;
     private controlYaw;
+    private cartesian;
+    private descriptor;
+    private frameDt;
+    setDescriptor(descriptor: RobotDescriptor | null | undefined): void;
+    private jointRadPerSec;
+    private stepsFor;
+    get isCartesian(): boolean;
     setControlYaw(yawRad: number): void;
     setTuning(t: VrTuning): void;
+    setMeasured(left: {
+        wrist: WristAngles;
+        q: ArmQ;
+    } | null, right: {
+        wrist: WristAngles;
+        q: ArmQ;
+    } | null): void;
+    private wristLimits;
+    private wristActionFor;
+    wristDiag(side: "left" | "right"): {
+        hand: WristAngles;
+        cmd: WristAngles;
+        hold: string;
+    };
     setGripperPos(left: number | null, right: number | null): void;
+    wristProbe(): {
+        left: [number, number, number];
+        right: [number, number, number];
+    };
+    handProbe(): {
+        left: [number, number, number];
+        right: [number, number, number];
+    };
     engagedArms(): {
         left: boolean;
         right: boolean;
     };
     reclutch(): void;
-    map(frame: VrFrame): VrMapResult;
+    map(frame: VrFrame, dtSeconds?: number): VrMapResult;
 }
 //# sourceMappingURL=vr.d.ts.map

@@ -28,7 +28,12 @@
 import * as THREE from "three";
 import { VrJogMapper, resolveTuning } from "./vr";
 import { buildRobotModel } from "./robot-model";
-import { CURRENT_FULL_LSB } from "./teleop";
+import { CURRENT_FULL_LSB, l3JointShorts } from "./teleop";
+// The ONE arm/disarm sequencing implementation, shared with the 2D ArmControl so the two
+// renders can never disagree about live torque.
+import { isPreparing, isStuck, isSettled, motorsLabel } from "./armPhase";
+import { WRIST_JOINTS } from "./wrist-anatomy";
+import { SOLVED_JOINTS } from "./arm-kinematics";
 const RESET_HOLD_MS = 1500;
 // Recenter is triggered by an in-VR button anchored above the LEFT controller, poked with
 // the right controller — see the recenter-button fields + updateRecenterButton() below.
@@ -133,13 +138,53 @@ const TUNE_ZONES = [
 // control, so it deliberately spends NO trigger/grip/face button — every one of those is a
 // real robot DOF. State + count come straight from RemoteTeleop.recordState(); a poke calls
 // RemoteTeleop.record(...). See docs/offline_recorder_design.md for the session/episode model.
-const REC_UP = 0.30; // metres above the right controller (stacked clear of TUNE_UP=0.17)
-const REC_W = 0.18;
-const REC_H = 0.12; // 1.5:1, matches the 480x320 canvas
+// Sized down 20% and lifted 2 cm on 2026-09-03: at the old 0.18x0.12 the panel rendered
+// large enough to visually collide with the tune panel below it. The offsets here are RAW
+// metres but the meshes carry scale UI_SCALE (0.8), so the drawn extent is 0.8x these — the
+// old panel spanned 0.252..0.348 against tune's 0.138..0.202, close enough that billboarding
+// (each panel lookAt()s the head about its OWN centre) swung them across each other at
+// off-axis viewing angles. Every recZones() rect below was scaled by the same 0.8 so the art
+// and the hit-test stay locked; the canvas is unchanged because the aspect is preserved.
+const REC_W = 0.144;
+const REC_H = 0.096; // 1.5:1, matches the 480x320 canvas
+// Centre-to-centre offset from the TUNE panel, along that panel's local up. This replaced a
+// wrist-axis anchor (REC_UP) on 2026-09-03: anchoring both panels up the forearm and letting
+// each billboard itself produced two independently-swivelling planes, and since each lookAt()s
+// the head about its OWN centre they swung across each other at off-axis viewing angles. Now
+// the panel takes the tune panel's orientation and offsets along that plane, so the pair is
+// one flat stacked surface that can never cross. Derived, not magic: half of each RENDERED
+// height (the meshes carry scale UI_SCALE) plus a margin, so resizing either panel re-spaces
+// the stack automatically.
+const REC_STACK_GAP = ((TUNE_H + REC_H) * UI_SCALE) / 2 + 0.012;
 const REC_POKE_DEPTH = 0.035; // left tip within this of the panel plane (local m) = a poke
-const REC_POKE_MARGIN = 0.012; // slack added around each button's rect for the hit-test
+// Scaled with the panel. Left at 0.012 the Finish/Discard hit rects would meet exactly at
+// x=0 (they sit 0.012 apart now), turning the dead zone between them into a shared edge that
+// the zone loop resolves by declaration order rather than by where the operator poked.
+const REC_POKE_MARGIN = 0.010; // slack added around each button's rect for the hit-test
 const REC_REARM_DEPTH = 0.07; // tip must pull this far off the plane before it can fire again
 const REC_RECONCILE_MS = 1200; // ignore robot state this long after a local poke (optimistic UI)
+// In-VR "motors" (arm/disarm) poke panel — the record panel's LEFT-wrist mirror: glance at
+// the left controller, poke with the RIGHT tip. It lives here and not on a controller button
+// because arming energizes hardware and every face button on a Quest controller is reachable
+// mid-drive; it lives in VR at all because /nori/vr is the headset-only surface, and until
+// now an operator there could not arm the robot without taking the headset off. Pre-arming
+// from the Remote page does NOT carry over — the gateway is one session per process
+// (gateway_node._on_session_closed exits for a clean respawn), so closing that session kills
+// its arming-keeper child and the arbiter's liveness release de-torques the arms.
+const ARM_W = 0.144;
+const ARM_H = 0.072; // 2:1, matches the 480x240 canvas
+// Centre-to-centre offset from the CONTROLS CARD, along that card's local up — the left-wrist
+// mirror of REC_STACK_GAP, and coplanar with it for the same reason.
+const ARM_STACK_GAP = ((CARD_H + ARM_H) * UI_SCALE) / 2 + 0.012;
+const ARM_POKE_DEPTH = 0.035; // right tip within this of the panel plane (local m) = a poke
+const ARM_POKE_MARGIN = 0.010;
+const ARM_REARM_DEPTH = 0.07; // tip must pull this far off before it can fire again
+// Longest the truth-lag lock may hold before the panel falls back to rendering whatever the
+// robot last reported. Matches ArmControlView's SETTLE_TIMEOUT_MS and for the same reason: it
+// has to OUTLAST the slowest real transition (20-45 s of torque release on the bench, "up to
+// a minute" cold), not race it — a timeout shorter than the transition would make every
+// normal disarm look like a lost command.
+const ARM_SETTLE_TIMEOUT_MS = 90000;
 // gripper Present_Current -> rumble. Raw sign-magnitude ints; tune on hardware.
 // Tuned stronger 2026-07-02 (was hard to feel): lower the contact threshold, reach full
 // rumble much sooner, and floor any real contact at HAPTIC_MIN so light grips still register.
@@ -203,6 +248,19 @@ export class VrSession {
         // The C6 robot schematic — a real articulated three.js model (not a texture), re-posed from
         // telemetry every frame. Same builder the desktop card mounts, so the two can't drift.
         this.robot = null;
+        this.diagLoggedAt = 0; // throttle for the motion diagnostic
+        // Commanded rate INTEGRATED over the diagnostic window, per side and key.
+        // The first version of this compared one frame's instantaneous rate against a
+        // whole second of accumulated joint motion, which cannot test sign agreement
+        // at all -- it produced a 50/50 "coin flip" twice and I read it as evidence
+        // both times (2026-09-06). Integrating both halves over the same window is
+        // what makes SENT and ROBOT comparable.
+        this.sentIntegral = {};
+        this.sentSince = 0;
+        // Joint positions at the moment each clutch engaged, so the diagnostic can
+        // report what the arm did over the SAME window the hand moved in.
+        this.jointsAtClutch = {};
+        this.wasEngaged = { left: false, right: false };
         // Operator-controlled turntable yaw of that model (left thumbstick X), radians. Survives
         // recenter: it's relative to the panel group, so re-aiming the cluster doesn't spin the robot.
         this.robotYaw = ROBOT_YAW;
@@ -281,6 +339,35 @@ export class VrSession {
         this.recTask = ""; // this session's grouping label (option C: "VR session <stamp>")
         this.recActedAt = 0; // performance.now() of the last local poke (reconcile grace)
         this.recDrawSig = ""; // last-painted signature (phase|kept|hot) — repaint only on change
+        // In-VR motors (arm/disarm) panel — left-wrist mirror of the record panel (ARM_* consts).
+        this.armBtn = null;
+        this.armMat = null;
+        this.armCanvas = null;
+        this.armCtx = null;
+        this.armTexture = null;
+        this.armShown = false;
+        this.armOpacity = 0;
+        this.armPoked = false; // between fire and re-arm (mirrors recPoked)
+        this.armHot = false; // right tip inside the button rect (redraw only on change)
+        this.armDrawSig = "";
+        // Robot-reported arm state, fed by the page from daemon_status (setArmState). `undefined`
+        // armed = this gateway predates remote arming, which is a DIFFERENT thing from disarmed and
+        // must render as such — offering an arm button that silently does nothing is worse in a
+        // headset than on a laptop, where at least the tooltip explains it.
+        this.armArmed = undefined;
+        this.armActivation = "";
+        // The robot's verbatim activation_detail. Without it the panel says
+        // "preparing..." forever and the operator has no idea a joint is parked past
+        // its limit and needs a physical nudge -- and the arm button is disabled in
+        // that state, so there is nothing to press either. Reported from a headset
+        // 2026-09-04 as arming hanging with no way out. See known issue 30.
+        this.armDetail = "";
+        this.armOnline = true;
+        // Truth-lag lock, same contract as ArmControlView: after a poke the panel renders the state
+        // the robot is LEAVING until isSettled() says the motion stack caught up. Cleared by the
+        // timeout so a lost verb cannot wedge the panel.
+        this.armPendingTarget = null;
+        this.armActedAt = 0;
         this.running = false;
         this.o = opts;
         this.b = opts.bindings ?? DEFAULT_BINDINGS;
@@ -322,6 +409,15 @@ export class VrSession {
     // that never reports health isn't shown as offline — telemetry staleness still catches that.
     setMotorsOnline(ok) {
         this.motorsOnline = ok;
+        this.armOnline = ok;
+    }
+    // Robot-reported arm state for the in-VR motors panel (the page wires daemon_status here).
+    // Both fields are needed, not just `armed`: they disagree in time by design — on disarm
+    // `armed:false` arrives while torque is still on — and armPhase.ts is what reconciles them.
+    setArmState(armed, activation, detail = "") {
+        this.armArmed = armed;
+        this.armActivation = activation;
+        this.armDetail = detail;
     }
     // Mirror the app's idle "Are you still there?" countdown into the headset. The 2D dialog is
     // invisible under an active WebXR session, so without this the operator would be disconnected
@@ -392,12 +488,36 @@ export class VrSession {
         // is off: a 3-unit floor plane looks right in the desktop card but would punch through the
         // panel cluster here. Lit by the directional light added below (the hemisphere light alone
         // renders the MeshStandardMaterial links flat and shapeless).
-        const robot = buildRobotModel({ showGrid: false });
-        robot.root.position.set(ROBOT_X + CLUSTER_X, ROBOT_Y, ROBOT_Z);
-        robot.root.rotation.set(0, ROBOT_YAW, 0);
-        robot.root.scale.setScalar(ROBOT_SCALE);
-        group.add(robot.root);
-        this.robot = robot;
+        //
+        // SHOWN ONLY FOR THE L-SERIES (2026-09-03). buildRobotModel is a hand-built
+        // SO101 chain — six named joints (shoulder_pan / shoulder_lift / elbow_flex
+        // / wrist_flex ...) with the daemon's zero-offsets baked into its angle
+        // convention. An A-series arm is a different 7-DOF chain (shoulder_pitch,
+        // shoulder_roll, bicep_yaw, elbow_pitch, forearm_yaw, wrist_pitch,
+        // wrist_roll) and has no shoulder_pan at all, so every key this model reads
+        // is absent from A3 telemetry. jointDeg() answers 0 for a missing key, which
+        // means it would render a motionless L2 robot in a rest pose it is not in —
+        // a confident lie about the arm you are steering, in a headset where you
+        // cannot see the real one. Nothing is better than that.
+        //
+        // Gated on l3JointShorts, the same predicate the keyboard uses to pick its
+        // per-motor keymap: null = L2 vocabulary or no descriptor yet (keep the
+        // legacy behaviour untouched), non-null = a chain this model cannot express.
+        const known = this.o.teleop.robotInfo()?.descriptor;
+        const nonL2 = l3JointShorts(known, "left") ?? l3JointShorts(known, "right");
+        if (nonL2) {
+            this.o.onLog("3D robot view: hidden — this robot's arms are "
+                + `${nonL2.length}-DOF (${nonL2.slice(0, 3).join(", ")}...) and the `
+                + "schematic only models the L-series chain");
+        }
+        else {
+            const robot = buildRobotModel({ showGrid: false });
+            robot.root.position.set(ROBOT_X + CLUSTER_X, ROBOT_Y, ROBOT_Z);
+            robot.root.rotation.set(0, ROBOT_YAW, 0);
+            robot.root.scale.setScalar(ROBOT_SCALE);
+            group.add(robot.root);
+            this.robot = robot;
+        }
         const keyLight = new THREE.DirectionalLight(0xffffff, 1.2);
         keyLight.position.set(2, 4, 3); // same key as the desktop card, so the model shades alike
         scene.add(keyLight);
@@ -485,6 +605,26 @@ export class VrSession {
         scene.add(recBtn);
         this.recBtn = recBtn;
         this.drawRecordPanel();
+        // Motors (arm/disarm) panel — the record panel's LEFT-wrist mirror (ARM_* consts).
+        const armCanvas = document.createElement("canvas");
+        armCanvas.width = 480;
+        armCanvas.height = 240;
+        this.armCanvas = armCanvas;
+        this.armCtx = armCanvas.getContext("2d");
+        const armTex = new THREE.CanvasTexture(armCanvas);
+        armTex.colorSpace = THREE.SRGBColorSpace;
+        this.armTexture = armTex;
+        const armMat = new THREE.MeshBasicMaterial({
+            map: armTex, transparent: true, opacity: 0, side: THREE.DoubleSide, depthTest: false,
+        });
+        this.armMat = armMat;
+        const armBtn = new THREE.Mesh(new THREE.PlaneGeometry(ARM_W, ARM_H), armMat);
+        armBtn.renderOrder = 998; // same layer as the controls card / tune / record panels
+        armBtn.visible = false;
+        armBtn.scale.setScalar(UI_SCALE);
+        scene.add(armBtn);
+        this.armBtn = armBtn;
+        this.drawArmPanel();
         const session = await xr.requestSession(mode, {
             optionalFeatures: ["local-floor", "bounded-floor"],
         });
@@ -607,6 +747,7 @@ export class VrSession {
         this.o.onEnd();
     }
     onXRFrame(frame) {
+        var _a;
         const renderer = this.renderer;
         const scene = this.scene;
         const camera = this.camera;
@@ -670,9 +811,86 @@ export class VrSession {
                     return typeof v === "number" ? v : null;
                 };
                 this.mapper.setGripperPos(gPos("left_arm_gripper.pos"), gPos("right_arm_gripper.pos"));
-                const res = this.mapper.map(vrFrame);
+                // Feed the anatomical wrist its anchor: the robot's OWN measured wrist
+                // angles in radians. Read from the same normalized telemetry, converted
+                // through ranges_si. Only consumed on a clutch edge, so the 15 Hz
+                // telemetry rate against 50 Hz robot state costs nothing here.
+                this.mapper.setMeasured(this.measuredArm("left"), this.measuredArm("right"));
+                // Which arm vocabulary this robot speaks (cartesian x/y/z/pitch/yaw vs the
+                // legacy cylindrical keys). Read per frame rather than latched at start:
+                // robotInfo() refreshes on every daemon (re)connect, so a robot that
+                // restarts mid-session is picked up without ending the VR session. It is a
+                // field read and a boolean coercion — cheap enough for the render loop.
+                this.mapper.setDescriptor(this.o.teleop.robotInfo()?.descriptor);
+                // dt drives the positional step (see Steps in vr.ts) — the robot holds
+                // the last rate until the next frame, so the frame period IS the scale.
+                const res = this.mapper.map(vrFrame, dt);
+                // Motion diagnostic (2026-09-04). Once a second while clutched, report
+                // the SAME gesture three ways so they can be compared directly:
+                //   HAND  — what the operator actually did, in robot words
+                //   SENT  — the normalized rates that went on the wire
+                //   ROBOT — what the arm actually did, from telemetry
+                // Reading any one of these alone has repeatedly led to wrong
+                // conclusions (a wrong axis looks like a dead axis; a refused solve
+                // looks like a bad mapping). Side by side, the failure names itself.
+                // Snapshot the arm's joints when a clutch engages, and forget them when
+                // it releases, so ROBOT below reports the same window HAND does.
+                {
+                    const eng = this.mapper.engagedArms();
+                    for (const side of ["left", "right"]) {
+                        if (eng[side] && !this.wasEngaged[side]) {
+                            this.jointsAtClutch[side] = { ...(this.tel?.state ?? {}) };
+                        }
+                        else if (!eng[side] && this.wasEngaged[side]) {
+                            delete this.jointsAtClutch[side];
+                        }
+                        this.wasEngaged[side] = eng[side];
+                    }
+                }
+                // Integrate what was actually commanded, every frame, so the window
+                // matches the joint deltas below.
+                for (const side of ["left", "right"]) {
+                    const arm = res.jog?.[`${side}_arm`];
+                    if (!arm)
+                        continue;
+                    const acc = ((_a = this.sentIntegral)[side] ?? (_a[side] = {}));
+                    for (const [k, v] of Object.entries(arm)) {
+                        acc[k] = (acc[k] ?? 0) + v * dt;
+                    }
+                }
+                if (nowMs - this.diagLoggedAt > 1000) {
+                    const eng = this.mapper.engagedArms();
+                    for (const side of ["left", "right"]) {
+                        if (!eng[side])
+                            continue;
+                        this.diagLoggedAt = nowMs;
+                        const line = this.motionDiagnostic(side, res.jog);
+                        this.sentIntegral[side] = {}; // window closes here
+                        this.sentSince = nowMs;
+                        this.o.onLog(line);
+                        // Also to the robot journal, so this is readable without taking the
+                        // headset off — see RemoteTeleop.clientLog.
+                        try {
+                            this.o.teleop.clientLog(line);
+                        }
+                        catch { /* never fatal */ }
+                    }
+                }
                 // null = nothing engaged this frame -> hand the stream back to the keyboard.
                 this.o.teleop.setExternalJog(res.jog);
+                // ABSOLUTE wrist, alongside the rate stream rather than inside it. The
+                // gateway latches `action` and a zero-jog does not cancel it, so the
+                // position-controlled wrist and the rate-controlled arm coexist on one
+                // channel. Untagged (no action_id): this is a continuous stream, not a
+                // move with a lifecycle, so nothing should be tracking done/blocked.
+                if (Object.keys(res.action).length) {
+                    // Streaming, not one-shot: drops under congestion and throttles to the
+                    // robot's 50 Hz tick rather than the XR loop's 72-90 Hz.
+                    try {
+                        this.o.teleop.sendStreamingAction(res.action);
+                    }
+                    catch { /* never fatal in the XR loop */ }
+                }
                 if (res.estop) {
                     // command("estop") THROWS on a dead control channel: the operator must be told
                     // the frame went nowhere (reach for the physical button), and the throw must
@@ -692,6 +910,7 @@ export class VrSession {
                 this.updateControlsCard(vrFrame, dt); // wrist-glance controls cheat-sheet
                 this.updateTunePanel(vrFrame, dt); // right-wrist glance sensitivity panel
                 this.updateRecordPanel(vrFrame, dt); // right-wrist glance record-dataset panel
+                this.updateArmPanel(vrFrame, dt); // left-wrist glance motors (arm/disarm) panel
                 if (this.recenterPending)
                     this.serviceRecenter(frame, refSpace);
                 this.applyHaptics(session);
@@ -1071,24 +1290,25 @@ export class VrSession {
     // so they can't drift. Kept deliberately small — this is a between-driving surface, not a
     // control the operator hunts through mid-task.
     recZones() {
+        // Rects are 0.8x their pre-2026-09-03 values, matching the REC_W/REC_H shrink above.
         if (this.recPhase === "recording") {
-            return [{ id: "episode_stop", x: 0, y: -0.01, w: 0.12, h: 0.05, label: "■ Stop episode", tone: "red" }];
+            return [{ id: "episode_stop", x: 0, y: -0.008, w: 0.096, h: 0.04, label: "■ Stop episode", tone: "red" }];
         }
         if (this.recPhase === "session") {
-            // Rows sit fully below the title/status text (text bottom ≈ local y 0.034).
-            const z = [{ id: "episode_start", x: 0, y: 0.006, w: 0.12, h: 0.044, label: "● Record", tone: "red" }];
+            // Rows sit fully below the title/status text (text bottom ≈ local y 0.027).
+            const z = [{ id: "episode_start", x: 0, y: 0.005, w: 0.096, h: 0.035, label: "● Record", tone: "red" }];
             if (this.recKept > 0) {
                 // A take is bankable, so offer Discard-last beside Finish (keep-by-default in VR; no
                 // in-headset video review — that's a laptop affordance).
-                z.push({ id: "session_end", x: -0.045, y: -0.039, w: 0.075, h: 0.036, label: "Finish", tone: "slate" });
-                z.push({ id: "episode_discard", x: 0.045, y: -0.039, w: 0.075, h: 0.036, label: "Discard", tone: "darkred" });
+                z.push({ id: "session_end", x: -0.036, y: -0.031, w: 0.06, h: 0.029, label: "Finish", tone: "slate" });
+                z.push({ id: "episode_discard", x: 0.036, y: -0.031, w: 0.06, h: 0.029, label: "Discard", tone: "darkred" });
             }
             else {
-                z.push({ id: "session_end", x: 0, y: -0.039, w: 0.105, h: 0.036, label: "Finish session", tone: "slate" });
+                z.push({ id: "session_end", x: 0, y: -0.031, w: 0.084, h: 0.029, label: "Finish session", tone: "slate" });
             }
             return z;
         }
-        return [{ id: "session_start", x: 0, y: -0.01, w: 0.12, h: 0.05, label: "Start session", tone: "blue" }];
+        return [{ id: "session_start", x: 0, y: -0.008, w: 0.096, h: 0.04, label: "Start session", tone: "blue" }];
     }
     // A poke fired on zone `id`: send the record() command AND advance the local phase
     // optimistically (the panel updates this frame, not a round-trip later). recActedAt gates
@@ -1168,15 +1388,20 @@ export class VrSession {
         }
         const rp = f.right?.position;
         const rq = f.right?.orientation;
-        if (!rp) {
+        const below = this.tuneBtn; // this panel stacks ON the tune panel, coplanar with it
+        if (!rp || !below) {
             this.recShown = false; // right hand not tracked: fade out (mirrors the tune panel)
         }
         else {
-            const off = new THREE.Vector3(0, REC_UP, 0);
             const q = rq ? new THREE.Quaternion(rq[0], rq[1], rq[2], rq[3]) : null;
-            if (q)
-                off.applyQuaternion(q);
-            btn.position.set(rp[0] + off.x, rp[1] + off.y, rp[2] + off.z);
+            // Coplanar stack (see REC_STACK_GAP): take the tune panel's orientation and offset
+            // along ITS local up, rather than billboarding separately off the wrist axis.
+            // updateTunePanel runs earlier in the frame loop, so this reads a transform already
+            // updated this frame — keep that order if the calls are ever rearranged.
+            below.updateMatrixWorld();
+            btn.quaternion.copy(below.quaternion);
+            const stackUp = new THREE.Vector3(0, 1, 0).applyQuaternion(below.quaternion);
+            btn.position.copy(below.position).addScaledVector(stackUp, REC_STACK_GAP);
             const head = new THREE.Vector3();
             this.renderer?.xr.getCamera().getWorldPosition(head);
             // Same glance test as the tune panel, and hidden while the right clutch is engaged
@@ -1193,7 +1418,7 @@ export class VrSession {
                 else if (this.recShown && facing < CARD_HIDE_DOT)
                     this.recShown = false;
             }
-            btn.lookAt(head); // billboard, same as the other hand-anchored UI
+            // No lookAt here — orientation comes from the panel below, which is the whole point.
         }
         const target = this.recShown ? 1 : 0;
         const step = CARD_FADE_PER_S * dt;
@@ -1243,6 +1468,337 @@ export class VrSession {
             this.drawRecordPanel();
         }
     }
+    // One gesture, reported three ways. See the call site for why.
+    // The robot's measured wrist angles (radians) for one side, or null when any
+    // of the three is missing or the descriptor lacks the SI bounds to convert it.
+    // Null rather than partial on purpose: anchoring two joints and guessing the
+    // third would command an arbitrary real angle on the one left out.
+    measuredWrist(side) {
+        return this.measuredArm(side)?.wrist ?? null;
+    }
+    // The robot's measured joint angles (RADIANS) for one side: the three wrist
+    // joints and the four the client now solves. Null rather than partial when any
+    // is missing or the descriptor lacks the SI bounds to convert it — anchoring
+    // some joints and guessing the rest would command arbitrary real angles.
+    //
+    // Read once per clutch to anchor, so the 15 Hz telemetry rate against 50 Hz
+    // robot state costs nothing: after the anchor the client owns the whole
+    // solution and never needs measured state again until the next squeeze.
+    measuredArm(side) {
+        const now = this.tel?.state;
+        const ranges = this.o.teleop.robotInfo()?.descriptor?.ranges_si;
+        if (!now || !ranges)
+            return null;
+        const si2rad = (joint) => {
+            const key = `${side}_arm_${joint}.pos`;
+            const norm = now[key];
+            const si = ranges[key];
+            if (typeof norm !== "number" || !si)
+                return null;
+            const span = si[1] - si[0];
+            if (!span)
+                return null;
+            return si[0] + ((norm + 100) / 200) * span;
+        };
+        const wrist = {};
+        for (const joint of WRIST_JOINTS) {
+            const v = si2rad(joint);
+            if (v === null)
+                return null;
+            wrist[joint] = v;
+        }
+        const q = [];
+        for (const joint of SOLVED_JOINTS) {
+            const v = si2rad(joint);
+            if (v === null)
+                return null;
+            q.push(v);
+        }
+        return { wrist, q: q };
+    }
+    motionDiagnostic(side, jog) {
+        const n = (v, d = 1) => (v >= 0 ? "+" : "") + v.toFixed(d);
+        // HAND — what the operator did, already in robot words (forward/left/up).
+        const pos = this.mapper.handProbe()[side];
+        const rot = this.mapper.wristProbe()[side];
+        const hand = `move fwd${n(pos[0] * 100)} left${n(pos[1] * 100)} up${n(pos[2] * 100)} cm`
+            + `   turn x${n(rot[0], 0)} y${n(rot[1], 0)} z${n(rot[2], 0)} deg`;
+        // SENT — rate INTEGRATED over this window (rate x seconds), not a single
+        // frame's snapshot. Comparing an instantaneous rate to a second of
+        // accumulated joint motion tests nothing; this is the half that makes the
+        // sign of SENT and the sign of ROBOT actually comparable.
+        const acc = this.sentIntegral[side] ?? {};
+        const sentParts = Object.entries(acc)
+            .filter(([, v]) => Math.abs(v) > 0.01)
+            .sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]))
+            .map(([k, v]) => `${k}${n(v, 2)}`);
+        const sent = sentParts.length ? `${sentParts.join(" ")} (rate·s)`
+            : "(nothing)";
+        // ROBOT — what the arm actually did over the same window, in DEGREES.
+        // Telemetry is normalized [-100,100]; ranges_si carries the matching SI
+        // bounds, so a normalized delta converts to real degrees. Without that the
+        // numbers are unitless and impossible to sanity-check against the hand.
+        const base = this.jointsAtClutch[side];
+        const now = this.tel?.state;
+        const ranges = this.o.teleop.robotInfo()?.descriptor?.ranges_si;
+        let robot = "(no telemetry)";
+        if (base && now) {
+            const moved = [];
+            for (const key of Object.keys(now)) {
+                if (!key.startsWith(`${side}_arm_`) || !key.endsWith(".pos"))
+                    continue;
+                const before = base[key];
+                if (typeof before !== "number")
+                    continue;
+                const dNorm = now[key] - before;
+                const si = ranges?.[key];
+                const deg = si
+                    ? ((dNorm / 200) * Math.abs(si[1] - si[0]) * 180) / Math.PI
+                    : dNorm; // no ranges_si: normalized units
+                if (Math.abs(deg) < 0.5)
+                    continue;
+                moved.push([key.slice(`${side}_arm_`.length, -4), deg]);
+            }
+            moved.sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]));
+            robot = moved.length
+                ? moved.slice(0, 4).map(([k, v]) => `${k}${n(v)}`).join(" ")
+                    + (ranges ? " deg" : " norm")
+                : "(did not move)";
+        }
+        // WRIST — commanded absolute angle vs the joint's actual angle, per axis,
+        // in degrees. Named for the GESTURE (roll/flex/dev) rather than the joint,
+        // because the joint names mislead: wrist_roll does not roll, it deviates.
+        // Reading "dev cmd+55 act+54" while waggling the hand sideways is the whole
+        // axis check, and it needs no robot-side logging to work.
+        const wd = this.mapper.wristDiag(side);
+        const meas = this.measuredWrist(side);
+        const AX = [
+            ["roll", "forearm_yaw"], ["flex", "wrist_pitch"], ["dev", "wrist_roll"],
+        ];
+        const wrist = meas
+            ? AX.map(([label, joint]) => `${label} hand${n(wd.hand[joint])} cmd${n(wd.cmd[joint])}`
+                + ` act${n((meas[joint] * 180) / Math.PI)}`).join(" | ")
+            : "(no telemetry)";
+        const tag = side === "left" ? "L" : "R";
+        // A refused solve is the one failure the operator cannot see from the arm
+        // itself — it just stops. Naming it (unreachable vs singular, and how big a
+        // step it wanted) is the difference between "steer around it" and "the robot
+        // is broken".
+        const hold = wd.hold ? `\n${tag} HOLD  ${wd.hold}` : "";
+        return `${tag} hand  ${hand}\n${tag} sent  ${sent}\n${tag} robot ${robot}`
+            + `\n${tag} wrist ${wrist}${hold}`;
+    }
+    // --- in-VR motors (arm/disarm) panel ---------------------------------------
+    // Is the arm verb actually available right now? Mirrors ArmControlView.enabled: the robot
+    // has to be online, report `armed` at all, and not be mid-transition or mid-poke.
+    armEnabled() {
+        const pending = this.armPendingTarget !== null
+            && !isSettled(this.armPendingTarget, this.armArmed === true, this.armActivation);
+        return this.armOnline
+            && this.armArmed !== undefined
+            && !isPreparing(this.armActivation)
+            && !pending;
+    }
+    // Anchor + reveal the motors panel above the LEFT controller and fire arm/disarm when the
+    // RIGHT tip pokes it. Mirrors updateRecordPanel with the hands swapped; there is one button,
+    // so the hit-test is a single rect rather than a zone loop.
+    updateArmPanel(f, dt) {
+        const btn = this.armBtn;
+        const mat = this.armMat;
+        if (!btn || !mat)
+            return;
+        // Drop the truth-lag lock once the robot has actually settled, or once the grace expires —
+        // whichever comes first. On expiry the panel goes back to rendering whatever the robot last
+        // reported, however unfinished that looks (same fallback as the 2D control).
+        if (this.armPendingTarget !== null) {
+            const settled = isSettled(this.armPendingTarget, this.armArmed === true, this.armActivation);
+            if (settled || performance.now() - this.armActedAt > ARM_SETTLE_TIMEOUT_MS) {
+                this.armPendingTarget = null;
+            }
+        }
+        const lp = f.left?.position;
+        const lq = f.left?.orientation;
+        const below = this.card; // this panel stacks ON the controls card, coplanar with it
+        if (!lp || !below) {
+            this.armShown = false; // left hand not tracked: fade out
+        }
+        else {
+            const q = lq ? new THREE.Quaternion(lq[0], lq[1], lq[2], lq[3]) : null;
+            // Coplanar stack (see ARM_STACK_GAP) — the left-wrist mirror of the record panel.
+            // updateControlsCard runs earlier in the frame loop, so the card transform is fresh.
+            below.updateMatrixWorld();
+            btn.quaternion.copy(below.quaternion);
+            const stackUp = new THREE.Vector3(0, 1, 0).applyQuaternion(below.quaternion);
+            btn.position.copy(below.position).addScaledVector(stackUp, ARM_STACK_GAP);
+            const head = new THREE.Vector3();
+            this.renderer?.xr.getCamera().getWorldPosition(head);
+            // Hidden while the LEFT clutch is engaged — driving rolls that wrist straight through
+            // the glance pose, and a panel that can arm the robot must not appear under a hand that
+            // is busy commanding an arm.
+            if (this.mapper.engagedArms().left) {
+                this.armShown = false;
+            }
+            else if (q) {
+                const up = new THREE.Vector3(0, 1, 0).applyQuaternion(q);
+                const toHead = head.clone().sub(btn.position).normalize();
+                const facing = up.dot(toHead);
+                if (!this.armShown && facing > CARD_SHOW_DOT)
+                    this.armShown = true;
+                else if (this.armShown && facing < CARD_HIDE_DOT)
+                    this.armShown = false;
+            }
+            // No lookAt — orientation comes from the controls card below.
+        }
+        const target = this.armShown ? 1 : 0;
+        const step = CARD_FADE_PER_S * dt;
+        this.armOpacity = this.armOpacity < target
+            ? Math.min(target, this.armOpacity + step)
+            : Math.max(target, this.armOpacity - step);
+        mat.opacity = this.armOpacity;
+        btn.visible = this.armOpacity > 0.01;
+        // Poke test only while (nearly) fully shown — no blind fires mid-fade.
+        let hot = false;
+        const rp = f.right?.position;
+        if (btn.visible && this.armOpacity > 0.8 && rp) {
+            btn.updateMatrixWorld();
+            const tip = btn.worldToLocal(new THREE.Vector3(rp[0], rp[1], rp[2]));
+            const z = this.armZone();
+            const inZone = Math.abs(tip.z) < ARM_POKE_DEPTH
+                && Math.abs(tip.x - z.x) <= z.w / 2 + ARM_POKE_MARGIN
+                && Math.abs(tip.y - z.y) <= z.h / 2 + ARM_POKE_MARGIN;
+            hot = inZone;
+            if (!this.armPoked && inZone) {
+                this.armPoked = true;
+                this.fireArmPoke();
+            }
+            else if (this.armPoked && Math.abs(tip.z) > ARM_REARM_DEPTH) {
+                this.armPoked = false;
+            }
+        }
+        else if (this.armPoked) {
+            this.armPoked = false; // hand left the panel entirely -> re-arm
+        }
+        const sig = `${this.armArmed}|${this.armActivation}|${this.armOnline}`
+            + `|${this.armPendingTarget}|${hot}|${this.armDetail}`;
+        if (sig !== this.armDrawSig) {
+            this.armHot = hot;
+            this.armDrawSig = sig;
+            this.drawArmPanel();
+        }
+    }
+    // The single button's rect, in the panel plane's LOCAL metres (see recZones()).
+    armZone() {
+        return { x: 0, y: -0.014, w: 0.09, h: 0.03 };
+    }
+    // A poke landed. Refuses while the verb is unavailable so a poke during the 20-45 s
+    // activation window can't queue a second verb behind the first.
+    fireArmPoke() {
+        if (!this.armEnabled()) {
+            this.o.onLog(this.armArmed === undefined
+                ? "motors: this robot's gateway doesn't support remote arming"
+                : "motors: busy — the motion stack is still moving between states");
+            return;
+        }
+        const target = !(this.armArmed === true);
+        this.armPendingTarget = target;
+        this.armActedAt = performance.now();
+        try {
+            this.o.teleop.setArmed(target);
+            this.o.onLog(target
+                ? "motors: arming — this takes 20-45 s while the buses come live"
+                : "motors: disarming — SUPPORT THE ARMS, they de-torque after the idle timer");
+        }
+        catch (e) {
+            this.armPendingTarget = null;
+            this.o.onLog(e.message);
+        }
+    }
+    // Paint the motors panel: a title, the armPhase status word, and one button. The status
+    // word comes from motorsLabel — the SAME function the 2D chip renders — so the headset and
+    // the laptop can never disagree about whether torque is live.
+    drawArmPanel() {
+        const ctx = this.armCtx;
+        const cv = this.armCanvas;
+        if (!ctx || !cv)
+            return;
+        const W = cv.width, H = cv.height;
+        const px = (x) => (0.5 + x / ARM_W) * W;
+        const py = (y) => (0.5 - y / ARM_H) * H;
+        ctx.clearRect(0, 0, W, H);
+        const armed = this.armArmed === true;
+        const enabled = this.armEnabled();
+        const label = motorsLabel({
+            pendingTarget: this.armPendingTarget, armed,
+            activation: this.armActivation, enabled,
+        });
+        // Render the state the robot is LEAVING while a poke is in flight (ArmControlView's
+        // `showArmed`): the verb flipping the instant ownership changes is the same early
+        // "disarmed" lie as the label, just louder.
+        const showArmed = this.armPendingTarget !== null ? !this.armPendingTarget : armed;
+        // ARMED gets a red border: in a headset the operator cannot see the robot, so live torque
+        // has to be readable at a glance, not spelled out.
+        ctx.fillStyle = "rgba(15,23,42,0.92)";
+        this.roundRect(ctx, 4, 4, W - 8, H - 8, 26);
+        ctx.fill();
+        ctx.strokeStyle = showArmed ? "#f87171" : "#64748b";
+        ctx.lineWidth = showArmed ? 6 : 4;
+        this.roundRect(ctx, 4, 4, W - 8, H - 8, 26);
+        ctx.stroke();
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = "#94a3b8";
+        ctx.font = "bold 22px system-ui, sans-serif";
+        ctx.fillText("MOTORS", W / 2, 34);
+        ctx.fillStyle = isStuck(this.armActivation) ? "#fbbf24"
+            : showArmed ? "#f87171" : "#cbd5e1";
+        ctx.font = "bold 26px system-ui, sans-serif";
+        ctx.fillText(label, W / 2, 64);
+        // The robot's own words, wrapped, while it is preparing or blocked. This is
+        // the difference between "preparing..." forever and "the left shoulder
+        // pitch joint is parked past its upper limit -- nudge it toward center".
+        if (this.armDetail && (isPreparing(this.armActivation)
+            || isStuck(this.armActivation))) {
+            ctx.font = "16px system-ui, sans-serif";
+            ctx.fillStyle = "#94a3b8";
+            const words = this.armDetail.split(/\s+/);
+            const lines = [];
+            let line = "";
+            for (const word of words) {
+                const next = line ? `${line} ${word}` : word;
+                if (ctx.measureText(next).width > W - 48 && line) {
+                    lines.push(line);
+                    line = word;
+                }
+                else {
+                    line = next;
+                }
+                if (lines.length === 2)
+                    break; // two lines is all the panel has
+            }
+            if (lines.length < 2 && line)
+                lines.push(line);
+            lines.forEach((text, i) => ctx.fillText(text, W / 2, 90 + i * 20));
+        }
+        const z = this.armZone();
+        const cx = px(z.x), cy = py(z.y);
+        const w = (z.w / ARM_W) * W, h = (z.h / ARM_H) * H;
+        ctx.globalAlpha = enabled ? 1 : 0.4;
+        ctx.fillStyle = this.armHot && enabled ? "rgba(34,197,94,0.95)"
+            : showArmed ? "rgba(51,65,85,0.95)" : "rgba(138,177,53,0.95)";
+        this.roundRect(ctx, cx - w / 2, cy - h / 2, w, h, 18);
+        ctx.fill();
+        ctx.strokeStyle = this.armHot && enabled ? "#bbf7d0" : "rgba(148,163,184,0.6)";
+        ctx.lineWidth = 3;
+        this.roundRect(ctx, cx - w / 2, cy - h / 2, w, h, 18);
+        ctx.stroke();
+        ctx.fillStyle = showArmed ? "#f1f5f9" : "#14131a";
+        ctx.font = "bold 26px system-ui, sans-serif";
+        ctx.fillText(showArmed ? "disarm" : "arm", cx, cy + 1);
+        ctx.globalAlpha = 1;
+        ctx.textAlign = "start"; // restore shared-ctx default
+        if (this.armTexture)
+            this.armTexture.needsUpdate = true;
+    }
     // Paint the record panel: a title + status line, then one rounded button per recZones()
     // entry, tinted by tone (blue=start, red=record/stop, slate=finish, darkred=discard) and
     // lit green while poked. Button rects derive from recZones() so art + hit-test stay locked.
@@ -1291,7 +1847,8 @@ export class VrSession {
             this.roundRect(ctx, cx - w / 2, cy - h / 2, w, h, 18);
             ctx.stroke();
             ctx.fillStyle = "#f1f5f9";
-            ctx.font = `bold ${z.w >= 0.1 ? 26 : 21}px system-ui, sans-serif`;
+            // Threshold scaled with the rects (was 0.1 against 0.12-wide pills).
+            ctx.font = `bold ${z.w >= 0.08 ? 26 : 21}px system-ui, sans-serif`;
             ctx.fillText(z.label, cx, cy + 1);
         }
         ctx.textAlign = "start"; // restore shared-ctx default

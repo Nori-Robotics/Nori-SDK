@@ -347,6 +347,7 @@ export declare class RemoteTeleop {
     private stopped;
     private perception;
     private actionSeq;
+    private lastStreamActionAt;
     private actionWaiters;
     private latestActionStatus;
     private cameraLayoutRaw;
@@ -382,6 +383,7 @@ export declare class RemoteTeleop {
     setKeyboardSpeed(s: number): void;
     setLeaderAction(leader: LeaderActionDeg | null): void;
     sendAction(action: Record<string, number>, actionId?: string): void;
+    sendStreamingAction(action: Record<string, number>): boolean;
     nextActionId(): string;
     sendPose(side: "left" | "right", positionM: [number, number, number] | number[], orientationXyzw?: [number, number, number, number] | number[], actionId?: string): void;
     private requestUuid;
@@ -434,6 +436,17 @@ export declare class RemoteTeleop {
         timeoutMs?: number;
     }): Promise<ActionStatus>;
     command(cmd: "estop" | "reset_latch" | "reset"): void;
+    /**
+     * Mirror a diagnostic line into the ROBOT's journal.
+     *
+     * Debug facility, not a product surface. The VR client's own log panel is
+     * invisible while an immersive session is running, so reading it means taking
+     * the headset off — which turned every axis/sign iteration into a multi-minute
+     * round trip. This puts the same line where `journalctl -u nori-gateway -f`
+     * can see it. The robot caps length and rate, ignores it entirely on older
+     * builds, and can never act on it.
+     */
+    clientLog(text: string): void;
     setArmed(on: boolean): void;
     private estopWaiters;
     estopConfirmed(timeoutMs?: number): Promise<void>;
@@ -516,6 +529,9 @@ export declare class RemoteTeleop {
     private sendCmd;
     onKeyDown(e: KeyboardEvent): boolean;
     onKeyUp(e: KeyboardEvent): void;
+    holdKey(key: string): boolean;
+    releaseKey(key: string): void;
+    releaseAllKeys(): void;
     private resolveLifts;
     private jogTick;
 }

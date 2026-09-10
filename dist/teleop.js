@@ -3,8 +3,8 @@
 // signaling + control-data-channel logic; the React page (pages/remote.tsx) only wires
 // it to the DOM (video element, form, keyboard) and renders status.
 //
-// It is the TypeScript port of rpi5/media/webrtc_operator.html in NoriTeleop — same
-// wire protocol, so it talks to the same `webrtc_robot.py` on the Pi:
+// It is the TypeScript port of the robot-side operator page — same
+// wire protocol, so it talks to the same WebRTC sender on the Pi:
 //   * Supabase Realtime broadcast channel (room = NORI_ROOM) for SDP/ICE exchange
 //   * the browser is the ANSWERER; a FRESH RTCPeerConnection per offer (robot restarts)
 //   * control rides an UNRELIABLE data channel the robot opens ('control'), bridged on
@@ -342,6 +342,9 @@ descriptor) {
 }
 const JOG_HZ_MS = 20; // 50 Hz level-jog
 const BUFFER_LIMIT = 16384; // skip a jog frame if the channel is congested
+// Minimum gap between streaming-action frames. 20 ms = the gateway's own 50 Hz
+// tick: anything faster is a frame it cannot act on.
+const STREAM_ACTION_MIN_MS = 20;
 export class RemoteTeleop {
     constructor(opts) {
         this.pc = null;
@@ -400,6 +403,7 @@ export class RemoteTeleop {
         this.perception = null;
         // ---- action completion (Phase E / G1) ------------------------------------
         this.actionSeq = 0; // mints unique action_ids
+        this.lastStreamActionAt = 0; // throttle for sendStreamingAction
         // Pending awaitAction() promises, keyed by action_id; resolved on the terminal action_status.
         this.actionWaiters = new Map();
         // Latest status seen per action_id (any state), so the executor can tell whether the daemon is
@@ -590,6 +594,31 @@ export class RemoteTeleop {
         if (actionId)
             frame.action_id = actionId;
         this.dcSend(frame);
+    }
+    // A CONTINUOUS stream of absolute targets (the VR anatomical wrist), as
+    // opposed to sendAction's one-shot move. Two differences, both deliberate:
+    //
+    //   - Drops under congestion, exactly like jogTick. A streaming target is
+    //     superseded ~20 ms later anyway, so skipping one costs nothing, whereas
+    //     queueing it behind a full buffer adds latency to everything after it.
+    //     sendAction must NOT do this — dropping a one-shot move silently would
+    //     leave the caller awaiting a target that was never sent.
+    //   - Throttled to the robot's own 50 Hz tick. An XR loop runs at 72-90 Hz,
+    //     and frames the robot cannot act on are pure channel load.
+    //
+    // Always untagged: a stream has no lifecycle to track. Returns whether the
+    // frame actually went out.
+    sendStreamingAction(action) {
+        const ch = this.controlCh;
+        if (!ch || ch.readyState !== "open")
+            return false;
+        if (ch.bufferedAmount > BUFFER_LIMIT)
+            return false;
+        const now = Date.now();
+        if (now - this.lastStreamActionAt < STREAM_ACTION_MIN_MS)
+            return false;
+        this.lastStreamActionAt = now;
+        return this.dcSend({ type: "control", seq: this.seq++, action });
     }
     // Mint a fresh, unique action_id for a move (Phase E). Human-readable for logs.
     nextActionId() {
@@ -890,6 +919,26 @@ export class RemoteTeleop {
     // Fire-and-forget like ordinary verbs; the truthful armed state comes BACK on
     // daemon_status.armed — render that, never this call. Robots without arming support
     // ignore the verb and never report `armed`.
+    /**
+     * Mirror a diagnostic line into the ROBOT's journal.
+     *
+     * Debug facility, not a product surface. The VR client's own log panel is
+     * invisible while an immersive session is running, so reading it means taking
+     * the headset off — which turned every axis/sign iteration into a multi-minute
+     * round trip. This puts the same line where `journalctl -u nori-gateway -f`
+     * can see it. The robot caps length and rate, ignores it entirely on older
+     * builds, and can never act on it.
+     */
+    clientLog(text) {
+        if (!text)
+            return;
+        try {
+            this.dcSend({ type: "client_log", text });
+        }
+        catch {
+            /* channel down — a debug line must never break a session */
+        }
+    }
     setArmed(on) {
         this.dcSend({ type: "command", [on ? "arm" : "disarm"]: true });
         this.log(on ? "arm requested" : "disarm requested — support the arms; they de-torque");
@@ -2380,6 +2429,26 @@ export class RemoteTeleop {
         const k = e.key === " " ? " " : e.key.toLowerCase();
         this.pressed.delete(k);
         this.cmdDown.delete(k);
+    }
+    // ---- touch / on-screen buttons ------------------------------------------
+    // The mobile pad drives the SAME held-key set as the keyboard, so a screen button
+    // is byte-identical to holding the key: sensitivity, arm scoping, mode, and the
+    // leader/policy gates in jogTick all apply unchanged. Unknown keys are ignored
+    // (returns false) rather than latching a key nothing maps.
+    holdKey(key) {
+        const k = key === " " ? " " : key.toLowerCase();
+        if (!(k in this.armKeymap() || k in BASE_KEYS || k in ZLIFT_KEYS))
+            return false;
+        this.pressed.add(k);
+        return true;
+    }
+    releaseKey(key) {
+        this.pressed.delete(key === " " ? " " : key.toLowerCase());
+    }
+    // Release everything at once — the mobile pad calls this on unmount, page hide and
+    // any lost pointer, so a button whose pointerup never arrives can't latch a jog.
+    releaseAllKeys() {
+        this.pressed.clear();
     }
     // External mappers (VR) speak PER-HAND lift intent: left_lift / right_lift. That is the
     // wire vocabulary on an L-series robot, but the A-series has ONE central column keyed
