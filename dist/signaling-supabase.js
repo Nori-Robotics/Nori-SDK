@@ -98,9 +98,9 @@ export class SupabaseSignaling {
     sendIce(payload) {
         this.channel?.send({ type: "broadcast", event: "ice", payload });
     }
-    sendBye() {
+    sendBye(session) {
         try {
-            this.channel?.send({ type: "broadcast", event: "bye", payload: {} });
+            this.channel?.send({ type: "broadcast", event: "bye", payload: session ? { session } : {} });
         }
         catch { /* noop */ }
     }

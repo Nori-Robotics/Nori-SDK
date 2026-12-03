@@ -10,7 +10,7 @@ export interface MockRobotSignalingPort {
     }) => void): void;
     onSdp(cb: (p: SdpPayload) => void): void;
     onIce(cb: (p: IcePayload) => void): void;
-    onBye(cb: () => void): void;
+    onBye(cb: (session?: string) => void): void;
 }
 export interface LoopbackSignalingOptions {
     latencyMs?: number;

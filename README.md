@@ -66,17 +66,18 @@ const teleop = new RemoteTeleop({
   // TURN is optional and currently not issued by default (see "Connectivity" below).
   // If we've sent you relay credentials, add: turnUrls: [TURN_URL], turnUser, turnCred.
   forceRelay: false,
-  arm: "right",             // which arm keyboard/jog drives
+  arm: "right", // which arm keyboard/jog drives
   onLog: (m) => console.log(m),
   onConnState: (s) => console.log("conn:", s),
-  onTelemetry: (t) => {     // live: loopHz, safety, tempC, batteryPercent, per-joint state{}, lift height mm…
+  onTelemetry: (t) => {
+    // live: loopHz, safety, tempC, batteryPercent, per-joint state{}, lift height mm…
     console.log("safety:", t.safety, "state:", t.state);
   },
   onMode: (mode) => console.log("mode:", mode),
   onControlActive: (a) => console.log("control:", a),
 });
 
-await teleop.start();       // subscribes, answers the robot's offer, opens the control channel
+await teleop.start(); // subscribes, answers the robot's offer, opens the control channel
 ```
 
 Video now flows into your `<video>` element and `onTelemetry` fires ~50×/s.
@@ -100,18 +101,24 @@ by changing one line:
 import { RemoteTeleop } from "@nori/sdk";
 import { createMockRobot } from "@nori/sdk/mock";
 
-const robot = createMockRobot();          // the fake robot, living in your page
+const robot = createMockRobot(); // the fake robot, living in your page
 const teleop = new RemoteTeleop({
-  signaling: robot.signaling,             // <- the ONLY line that differs from production
+  signaling: robot.signaling, // <- the ONLY line that differs from production
   videoEl: document.querySelector("video")!,
-  stun: "", turnUrls: [], turnUser: "", turnCred: "", forceRelay: false,
+  stun: "",
+  turnUrls: [],
+  turnUser: "",
+  turnCred: "",
+  forceRelay: false,
   arm: "right",
   onLog: console.log,
   onConnState: (s) => console.log("conn:", s),
-  onTelemetry: (t) => console.log(t.safety, t.state["right_arm_shoulder_pan.pos"]),
-  onMode: () => {}, onControlActive: () => {},
+  onTelemetry: (t) =>
+    console.log(t.safety, t.state["right_arm_shoulder_pan.pos"]),
+  onMode: () => {},
+  onControlActive: () => {},
 });
-await teleop.start();                     // connects in ~a second, telemetry + video flowing
+await teleop.start(); // connects in ~a second, telemetry + video flowing
 // later: robot.restart() simulates a robot reboot; robot.stop() tears it down.
 ```
 
@@ -119,10 +126,17 @@ What the mock gives you:
 
 - **A drivable robot**: jog (keyboard/`setExternalJog`), absolute `sendAction` targets with the
   full `accepted -> active -> done|clamped|blocked` action-status lifecycle, range clamping
-  (clamp-don't-reject, like the daemon), `estop`/`reset_latch` latching, and an arrival-keyedwatchdog that stops motion when your control frames go silent — so your error handling is testable, not just your happy path.
+  (clamp-don't-reject, like the daemon), `estop`/`reset_latch` latching, and an arrival-keyed
+  watchdog that stops motion when your control frames go silent — so your error handling is
+  testable, not just your happy path. `sendPose` is accepted too (the mock advertises
+  `pose_targets`) but is **protocol-only** — no IK, a nudge on one joint. Subclass
+  `MockDaemonSim` and override `handleFrame` to make it geometric (the Lab's `A3MockSim` does
+  exactly this with `solveWristPoint` from `@nori/sdk/vr`).
 - **Test-pattern video**: a canvas-drawn composite honoring the `camera_layout` grid, so
   `videoStream()`, `cameraView(role)`, `captureFrame`/`snapshot(role)` all work. Tiles move
   when you jog (a dot tracks `shoulder_pan`), so "is my view wired up" is answerable by eye.
+  Bring your own feed with `createMockRobot({ videoStream })` — any `MediaStream` (e.g. a
+  `canvas.captureStream()` of rendered scenes) tiled in the sim's `camera_layout` order.
 - **The real handshake**: `onReady`/`robotInfo()` deliver a descriptor (12 joints, 4 cameras,
   ranges) shaped exactly like a real robot's.
 - **Determinism for CI**: the simulation core (`MockDaemonSim`) is pure and seeded — no
@@ -137,7 +151,9 @@ Robots advertising `named_navigation` expose map-bound destinations through `Rem
 await teleop.rememberWaypoint("charging station");
 const started = await teleop.navigateToWaypoint("charging station");
 if (!started.ok || !started.goalId) throw new Error(started.error);
-const result = await teleop.awaitNavigation(started.goalId, { timeoutMs: 120_000 });
+const result = await teleop.awaitNavigation(started.goalId, {
+  timeoutMs: 120_000,
+});
 ```
 
 The remaining methods are `listWaypoints()`, `deleteWaypoint()`,
@@ -150,6 +166,81 @@ session's goal.
 Any of these can resolve with `unreachable: true`, meaning the client never got a reply and the
 robot's state is **unknown** — not that it stopped. A `navigateToWaypoint()` that resolves
 unreachable may still be driving. Branch on `unreachable` before reading `state` or `active`.
+
+## The map, places by pose, and driving to a point
+
+Robots advertising `navigation_map` share their saved map and every waypoint's pose, and
+accept waypoint edits by pose. Robots advertising `navigation_goal_pose` also drive to a
+point on the map.
+
+```ts
+const status = await teleop.getNavigationStatus();
+const { map } = await teleop.getNavigationMap({ mapSha256: status.mapSha256 });
+if (!map) throw new Error("no map");
+const image = new Blob([map.png], { type: "image/png" }); // draw it with <img> or a canvas
+
+// A click at canvas pixel (px, py) on the unscaled image:
+const { x, y } = pixelToMap(map, px, py);
+const started = await teleop.navigateToPose({ x, y }, map.mapSha256); // MOVES THE ROBOT
+if (!started.ok || !started.goalId) throw new Error(started.error);
+await teleop.awaitNavigation(started.goalId);
+```
+
+Poses are metres and radians in the saved map's frame: x to the right and y up on the
+image, yaw counter-clockwise from +x. `mapToPixel()` and `pixelToMap()` convert to and from
+image pixels for drawing (row 0 is the top). To ask which cell a point is in, use
+`mapToCell()` or `mapContains()`: they apply the robot's rule for points on grid lines and
+edges, which flooring a pixel does not. The image has three values: `MAP_OCCUPIED` (0),
+`MAP_FREE` (255) and `MAP_UNKNOWN` (128).
+
+`getNavigationMap()` takes `timeoutMs` (the whole fetch, 60 s by default) and
+`idleTimeoutMs` (silence before it asks once more, 5 s). Calls made while a fetch is in
+flight share it, and the cached map is dropped when a status reports a different active
+map.
+
+- **Places:** `listWaypoints()` now returns `pose` (`{x, y, yaw}`), `source` and
+  `verified` for each. `rememberWaypointAt(name, pose, mapSha256)`, `moveWaypoint(...)` and
+  `renameWaypoint(...)` edit them; `moveWaypoint`, `renameWaypoint` and `deleteWaypoint`
+  take `expectedSavedAtUnix` so an edit from a stale view is refused.
+- **The robot checks every pose against its map.** It keeps it, moves it up to 0.30 m to
+  stay clear of obstacles, or refuses it. A moved pose still resolves `ok: true`; the reply
+  carries the pose it used (`waypoint` or `goalPose`), with `adjusted: true` and a `note`
+  saying how far. `error` is not set on such a reply: it means a failure and nothing else.
+- **`mapSha256` is the map the pose was placed on.** If the robot has since switched maps
+  it refuses; fetch the map again. Every `NavigationStatus` carries the active fingerprint.
+- **`navigateToPose()` is a trip like any other.** Without `yaw` the robot ends facing the
+  way it travelled. Calling it (or `navigateToWaypoint()`) again while your own trip is
+  running replaces that trip: the old goal ends `canceled` with
+  `error: "replaced by a new goal"`. The robot can refuse the replacement ("try again in a
+  moment") while the
+  earlier trip is still starting or being canceled; that reply describes the earlier
+  trip, so check `ok` before using its `goalId`. Other sessions are still refused while a
+  trip runs.
+- **Starting and waiting.** A start's reply is usually `starting` or `preparing`, and a
+  robot whose navigation was not running can stay in `preparing` for one to three minutes.
+  `awaitNavigation()` now waits 300 s by default (it was 120 s) and answers at once for any
+  of the last 32 finished goals, including one replaced before it was awaited. The two
+  start calls wait 10 s for their acknowledgement (it was 5 s).
+- **Where the robot is:** `configureSensorStreams({ poseHz: 2 })` turns on `onMapPose`
+  (up to 5 Hz). Frames arrive only while the robot is localized on its saved map, so
+  silence means "not localized now": compare a pose's `receivedAtMs` with `Date.now()`
+  and grey it out after a few seconds. Check `mapSha256` before drawing a pose on a map.
+
+### Building against the mock
+
+`MockDaemonSim` (`@nori/sdk/mock`) has a saved map (a 4 m x 3 m room with walls, a
+cabinet and an unseen corner) and behaves as the robot does, including the parts that are
+easy to get wrong in an app:
+
+- A start is acknowledged as `starting`, not `navigating`. Pass `navigationPrepareS` to
+  rehearse the one to three minutes a robot can spend in `preparing`.
+- A redirect sent before the earlier trip is under way is refused ("the previous trip is
+  just starting; try again in a moment").
+- A start the robot cannot carry out is recorded as `failed` under its goal id; with a trip
+  running, that trip is left alone and the reply describes it.
+- `poseAvailable` is false in the reply that turns the pose stream on. Set
+  `sim.localized = false` to rehearse a robot that is not localized (no poses arrive).
+- `hasMap: false` makes `getNavigationMap()` resolve `ok: false`.
 
 ## LiDAR and IMU
 
@@ -176,7 +267,7 @@ robot restarts and network blips, with link-quality metrics exposed on the sessi
 headless/ML tooling (env wrapper, policy runner, CLI diagnostics) lands Python-first in
 `nori-sdk` on PyPI.
 
-Honest limits (v1): no audio tracks (`joinCall()` degrades to local-only), no perception frames (use `injectPerception()`), motion is *plausible, not kinematically true* — cylindrical dofs nudge a fixed joint mapping so telemetry visibly responds. Never use mock trajectories to validate motion or train anything. `createMockRobot()` needs a browser (WebRTC + canvas); `MockDaemonSim` alone runs anywhere.
+Honest limits (v1): no audio tracks (`joinCall()` degrades to local-only), no perception frames (use `injectPerception()`), motion is _plausible, not kinematically true_ — cylindrical dofs nudge a fixed joint mapping so telemetry visibly responds. Never use mock trajectories to validate motion or train anything. `createMockRobot()` needs a browser (WebRTC + canvas); `MockDaemonSim` alone runs anywhere.
 
 One gotcha worth knowing (it applies to real robots too, so the mock reproduces it):
 
@@ -199,7 +290,7 @@ How the media/control connection is established, and what you need for each situ
   the one case that needs a **TURN relay** (`turnUrls`/`turnUser`/`turnCred`). We do not issue
   TURN credentials by default yet — **if you hit this, tell us and we'll provision relay
   credentials for you**; they slot into the three options above with no other change.
-  (`forceRelay: true` then forces all traffic through the relay — useful to *verify* the TURN
+  (`forceRelay: true` then forces all traffic through the relay — useful to _verify_ the TURN
   path, not something to leave on.)
 - **A VPN or overlay network on YOUR machine** (Tailscale, WireGuard, corporate VPN): disable
   it — or exclude its interface — while driving robots. ICE can pick the tunnel path even when
@@ -225,28 +316,34 @@ or subscribe with the `onReady` option:
 const teleop = new RemoteTeleop({
   /* ...options as above... */
   onReady: (info) => {
-    if (!info.accepted) { console.error("robot refused session:", info.error); return; }
+    if (!info.accepted) {
+      console.error("robot refused session:", info.error);
+      return;
+    }
     console.log("protocol v" + info.protocolVersion, "units:", info.normMode);
     console.log("joints:", info.descriptor?.joints);
-    console.log("cameras:", info.descriptor?.cameras);   // same roles as the CameraLayout tiles
-    console.log("gripper range:", info.descriptor?.ranges?.["right_arm_gripper.pos"]);
+    console.log("cameras:", info.descriptor?.cameras); // same roles as the CameraLayout tiles
+    console.log(
+      "gripper range:",
+      info.descriptor?.ranges?.["right_arm_gripper.pos"],
+    );
   },
 });
 ```
 
 What's in a `RobotInfo`:
 
-| Field | Meaning |
-|---|---|
-| `accepted` | `false` = the daemon refused the session (`error` says why). The connection stays up so you can see logs/telemetry, but control frames are ignored. |
-| `protocolVersion` | The daemon's nori-protocol major. Compared against this SDK's `NORI_PROTOCOL_VERSION`; a difference sets `versionMismatch`. |
-| `normMode` | Units of every `.pos` value in state/action: `"range_m100_100"` (normalized) or `"degrees"`. |
-| `watchdogProfile` | `{ t_warn_ms, t_stop_ms }` — control-frame silence beyond these slows, then stops, the robot. **Disclosure, not negotiation**: the daemon picks it from the measured link; you can't change it. |
-| `descriptor` | What the robot is: `joints` (every drivable `<motor>.pos` key), `base`, `aux` (e.g. lifts), `cameras` (roles, matching the composite layout tiles), `ranges` — the authoritative `[min, max]` per key (out-of-range values are **clamped robot-side, never rejected**, so use `ranges` to scale your inputs, not to pre-validate) — and two optional maps: `jog_scale`, the nominal commanded scale of a full-deflection jog per namespace (never achieved velocity; absent on the frozen L2 fleet forever — its `task` table now names `yaw` as the canonical angular-z verb, with `shoulder_pan` kept as a deprecated alias), and `ranges_si`, the calibrated SI bounds per normalized key (radians/metres; bounds may be inverted where calibration reverses an axis — interpolate as written, never sort; absent means unknown, don't substitute a guess). |
-| `initialState` | The joint pose at session start. |
-| `versionMismatch` | **Advisory.** Mixed daemon versions exist across the fleet, so the SDK warns and proceeds — unknown frame types are ignored by both sides, so a mismatch means vocabulary gaps, never unsafe behavior. |
-| `model` | **Advisory label** ("L2", "A3") for logs and dataset provenance. Don't branch on it — branch on `descriptor` and `capabilities` (nori-protocol MODELS.md) — with ONE sanctioned exception the SDK already handles internally: the frozen L2 fleet's base-angular wire sign (see "Driving the robot → Base"). Deployed L2 daemons predate this field and never send it, so absence is not evidence of a non-L2 robot. |
-| `capabilities` | Optional verbs this robot honours beyond the core (`"task_jog"`, `"pose_targets"`, `"record"`, …). **Three-valued** — check with `supportsCapability(info, cap)`, which returns `true`/`false` when declared and `undefined` when the ack predates the field; `undefined` means *unknown, probe or assume legacy*, never *no*. An explicitly empty `[]` means none. |
+| Field             | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `accepted`        | `false` = the daemon refused the session (`error` says why). The connection stays up so you can see logs/telemetry, but control frames are ignored.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `protocolVersion` | The daemon's nori-protocol major. Compared against this SDK's `NORI_PROTOCOL_VERSION`; a difference sets `versionMismatch`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `normMode`        | Units of every `.pos` value in state/action: `"range_m100_100"` (normalized) or `"degrees"`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `watchdogProfile` | `{ t_warn_ms, t_stop_ms }` — control-frame silence beyond these slows, then stops, the robot. **Disclosure, not negotiation**: the daemon picks it from the measured link; you can't change it.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `descriptor`      | What the robot is: `joints` (every drivable `<motor>.pos` key), `base`, `aux` (e.g. lifts), `cameras` (roles, matching the composite layout tiles), `ranges` — the authoritative `[min, max]` per key (out-of-range values are **clamped robot-side, never rejected**, so use `ranges` to scale your inputs, not to pre-validate) — and two optional maps: `jog_scale`, the nominal commanded scale of a full-deflection jog per namespace (never achieved velocity; absent on the frozen L2 fleet forever — its `task` table now names `yaw` as the canonical angular-z verb, with `shoulder_pan` kept as a deprecated alias), and `ranges_si`, the calibrated SI bounds per normalized key (radians/metres; bounds may be inverted where calibration reverses an axis — interpolate as written, never sort; absent means unknown, don't substitute a guess). |
+| `initialState`    | The joint pose at session start.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `versionMismatch` | **Advisory.** Mixed daemon versions exist across the fleet, so the SDK warns and proceeds — unknown frame types are ignored by both sides, so a mismatch means vocabulary gaps, never unsafe behavior.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `model`           | **Advisory label** ("L2", "A3") for logs and dataset provenance. Don't branch on it — branch on `descriptor` and `capabilities` (nori-protocol MODELS.md) — with ONE sanctioned exception the SDK already handles internally: the frozen L2 fleet's base-angular wire sign (see "Driving the robot → Base"). Deployed L2 daemons predate this field and never send it, so absence is not evidence of a non-L2 robot.                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `capabilities`    | Optional verbs this robot honours beyond the core (`"task_jog"`, `"pose_targets"`, `"record"`, …). **Three-valued** — check with `supportsCapability(info, cap)`, which returns `true`/`false` when declared and `undefined` when the ack predates the field; `undefined` means _unknown, probe or assume legacy_, never _no_. An explicitly empty `[]` means none.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 
 Old daemons may send a bare ack — every field except `accepted` is optional, so null-check what
 you read. The ack is re-sent on every daemon (re)connect (a robot restart mid-session refreshes
@@ -266,8 +363,10 @@ identical regardless of source):
 **Keyboard** — hand key events to the client (see `keybindLegend(mode)` for the live key map):
 
 ```ts
-window.addEventListener("keydown", (e) => { if (teleop.onKeyDown(e)) e.preventDefault(); });
-window.addEventListener("keyup",   (e) => teleop.onKeyUp(e));
+window.addEventListener("keydown", (e) => {
+  if (teleop.onKeyDown(e)) e.preventDefault();
+});
+window.addEventListener("keyup", (e) => teleop.onKeyUp(e));
 ```
 
 **Programmatic jog** — push normalized rates in `[-1, 1]` per DOF (streamed at 50 Hz):
@@ -275,7 +374,7 @@ window.addEventListener("keyup",   (e) => teleop.onKeyUp(e));
 ```ts
 teleop.setExternalJog({
   right_arm: { shoulder_pan: 0.5, elbow_flex: -0.3 },
-  right_lift: 0.2,        // per-arm lift velocity
+  right_lift: 0.2, // per-arm lift velocity
 });
 teleop.setExternalJog(null); // stop
 ```
@@ -299,16 +398,16 @@ the quirk by omission.
 **Commands & mode:**
 
 ```ts
-teleop.command("estop");        // also: "reset_latch" | "reset"
-teleop.setArm("left");          // switch which arm is driven
-teleop.toggleMode();            // task-space <-> per-joint (label reads "cartesian" on
-                                // robots advertising jog_scale.task, "cylindrical" otherwise)
+teleop.command("estop"); // also: "reset_latch" | "reset"
+teleop.setArm("left"); // switch which arm is driven
+teleop.toggleMode(); // task-space <-> per-joint (label reads "cartesian" on
+// robots advertising jog_scale.task, "cylindrical" otherwise)
 ```
 
 **Teardown:**
 
 ```ts
-await teleop.stop();            // tells the robot to restart cleanly, tears down the peer
+await teleop.stop(); // tells the robot to restart cleanly, tears down the peer
 ```
 
 ## The safety contract
@@ -325,11 +424,11 @@ What the robot enforces, and how you see it in telemetry:
 
 **`telemetry.safety`** (typed as `SafetyState`):
 
-| Value | What the robot is doing | What you do |
-|---|---|---|
-| `"ok"` | Normal operation. | Carry on. |
+| Value         | What the robot is doing                                                                                                                        | What you do                                                                  |
+| ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| `"ok"`        | Normal operation.                                                                                                                              | Carry on.                                                                    |
 | `"safe_hold"` | Refusing motion to protect itself — either the Pi is too hot or your control frames went silent past the watchdog stop threshold. Not a latch. | Fix the cause (let it cool / restore your control stream); it clears itself. |
-| `"latched"` | **E-STOP is latched** (operator command or the robot's physical button). Motion blocked, motors torque-limited. | Clear deliberately with `command("reset_latch")` once the situation is safe. |
+| `"latched"`   | **E-STOP is latched** (operator command or the robot's physical button). Motion blocked, motors torque-limited.                                | Clear deliberately with `command("reset_latch")` once the situation is safe. |
 
 **`telemetry.watchdog`** (typed as `WatchdogState`): `"ok"` → `"warn"` (your control frames
 went quiet past `t_warn_ms`, or the robot is shedding thermal load) → `"stop"` (quiet past
@@ -338,17 +437,17 @@ arrive in the handshake — you can read them, not set them.
 
 **Stalls are deliberately NOT a safety state.** When a joint is pushed against something, the
 robot cuts torque **on that joint only** and keeps everything else running; it self-clears when
-you jog the stalled joint *away* from the obstruction. You'll see it as an `action_status`
+you jog the stalled joint _away_ from the obstruction. You'll see it as an `action_status`
 with `reason: "stall:<joint>"`, not as a global stop. Reason strings follow the
 pattern `"<cause>:<detail>"` — e.g. `"stall:right_arm_elbow_flex"`, `"estop:button"`.
 
 **The three commands** (`command(...)` on `RemoteTeleop`, also bound to keys):
 
-| Command | Effect |
-|---|---|
-| `"estop"` | Trip the E-STOP latch now (safety → `"latched"`). Always available; never rate-limited. |
+| Command         | Effect                                                                                                       |
+| --------------- | ------------------------------------------------------------------------------------------------------------ |
+| `"estop"`       | Trip the E-STOP latch now (safety → `"latched"`). Always available; never rate-limited.                      |
 | `"reset_latch"` | Clear the E-STOP and any stall latches, restore normal torque. Deliberate act — nothing else clears a latch. |
-| `"reset"` | Return the arm(s) to their neutral pose (a motion command, not a latch operation — refused while latched). |
+| `"reset"`       | Return the arm(s) to their neutral pose (a motion command, not a latch operation — refused while latched).   |
 
 One more disclosure: **out-of-range targets are clamped, never rejected.** Sending a `.pos`
 beyond `descriptor.ranges` moves the joint to the boundary and (for tagged actions) reports
@@ -361,17 +460,17 @@ The robot's inbound video is one media track on the peer connection. You can att
 long-lived session renders on different pages:
 
 ```ts
-teleop.setVideoEl(myVideoEl);   // point the live stream at this element (null to detach)
-teleop.setAudioEl(myAudioEl);   // same for the robot's inbound audio sink
+teleop.setVideoEl(myVideoEl); // point the live stream at this element (null to detach)
+teleop.setAudioEl(myAudioEl); // same for the robot's inbound audio sink
 ```
 
-Detaching with `null` stops *rendering* but the robot keeps encoding + sending. On a Pi 5 (no
+Detaching with `null` stops _rendering_ but the robot keeps encoding + sending. On a Pi 5 (no
 hardware H.264 encoder — video is software x264, often the biggest power draw) that's wasteful when
 nothing is watching. Pause the **encoder itself**, not just the sink:
 
 ```ts
-teleop.pauseVideo();            // robot drops frames BEFORE the encoder -> it goes idle (power saved)
-teleop.resumeVideo();           // re-enable; the robot forces a keyframe so video reappears at once
+teleop.pauseVideo(); // robot drops frames BEFORE the encoder -> it goes idle (power saved)
+teleop.resumeVideo(); // re-enable; the robot forces a keyframe so video reappears at once
 ```
 
 Notes: pause/resume ride the control data channel (no renegotiation, fast resume) and are safe to
@@ -383,17 +482,17 @@ video never affects jog/telemetry. A fresh session starts flowing at the default
 track directly:
 
 ```ts
-const blob = await teleop.captureFrame();   // JPEG Blob, or null if no video is arriving
+const blob = await teleop.captureFrame(); // JPEG Blob, or null if no video is arriving
 // If the encoder may be paused, use snapshot(): it resumes, waits for a frame, grabs, re-pauses:
-const still = await teleop.snapshot();       // JPEG Blob, or null
+const still = await teleop.snapshot(); // JPEG Blob, or null
 ```
 
 **Per-camera stills.** Both take an optional camera `role` (from the layout — see "Per-camera
 views" below) to crop one tile out of the composite; this is what a per-camera LLM `look` maps to:
 
 ```ts
-const wrist = await teleop.snapshot(500, "left_wrist");     // one tile, or null
-const over  = await teleop.captureFrame("image/jpeg", 0.7, "overhead");
+const wrist = await teleop.snapshot(500, "left_wrist"); // one tile, or null
+const over = await teleop.captureFrame("image/jpeg", 0.7, "overhead");
 ```
 
 ⚠️ **Unknown role -> `null`, never the full composite.** Deliberate: if your caller labeled the
@@ -407,7 +506,7 @@ unit-tested) if you need the same math elsewhere.
 `MediaRecorder`:
 
 ```ts
-const stream = teleop.videoStream();        // MediaStream | null (null until the track arrives)
+const stream = teleop.videoStream(); // MediaStream | null (null until the track arrives)
 // e.g. record it:
 const rec = new MediaRecorder(stream!);
 // Do NOT stop() its tracks — they belong to the peer connection. Just drop your reference.
@@ -419,12 +518,12 @@ see "What to expect" below). The bridge announces which camera is in which tile
 `MediaStream` so you never do quadrant math:
 
 ```ts
-teleop.cameraLayoutInfo();                       // {cols, rows, tiles} | null (also: onCameraLayout)
-const view = teleop.cameraView("left_wrist");    // CameraViewHandle | null
+teleop.cameraLayoutInfo(); // {cols, rows, tiles} | null (also: onCameraLayout)
+const view = teleop.cameraView("left_wrist"); // CameraViewHandle | null
 if (view) {
-  myVideoEl.srcObject = view.stream;             // or feed it to CV / MediaRecorder
+  myVideoEl.srcObject = view.stream; // or feed it to CV / MediaRecorder
   // later:
-  view.stop();                                   // ends the crop loop (composite unaffected)
+  view.stop(); // ends the crop loop (composite unaffected)
 }
 ```
 
@@ -444,11 +543,19 @@ import { SupabaseSignaling } from "@nori/sdk/supabase";
 const teleop = new RemoteTeleop({
   signaling: new SupabaseSignaling(supabase, room, console.log),
   videoEl: document.querySelector("video")!,
-  stun, turnUrls, turnUser, turnCred, forceRelay: false,
-  arm: "right", onLog: console.log, onConnState: console.log,
-  onTelemetry: () => {}, onMode: () => {}, onControlActive: () => {},
+  stun,
+  turnUrls,
+  turnUser,
+  turnCred,
+  forceRelay: false,
+  arm: "right",
+  onLog: console.log,
+  onConnState: console.log,
+  onTelemetry: () => {},
+  onMode: () => {},
+  onControlActive: () => {},
 });
-teleop.start();                                  // video appears in the element when connected
+teleop.start(); // video appears in the element when connected
 // teleop.stop() to tear down.
 ```
 
@@ -473,11 +580,11 @@ teleop.start();                                  // video appears in the element
 ## Perception — structured world-state
 
 Separate from the video track (human eyes) and the one-shot LLM-vision still: `perceive()` returns
-the latest **structured** detections from the daemon's on-Pi perception process, so a *running*
+the latest **structured** detections from the daemon's on-Pi perception process, so a _running_
 program can react to what the robot sees.
 
 ```ts
-const world = teleop.perceive();               // PerceptionView | null (null = no frame yet)
+const world = teleop.perceive(); // PerceptionView | null (null = no frame yet)
 const cup = world?.objects.find((o) => o.label === "cup");
 if (cup?.xyz && (teleop.perceptionAgeMs() ?? Infinity) < 500) {
   // cup.xyz is [x,y,z] in robot-base meters; cup.bbox is normalized [x,y,w,h]. Both optional —
@@ -497,12 +604,12 @@ nori-protocol `perception.json`).
 ## Action completion
 
 Tag an absolute move with an `action_id` and the daemon reports its lifecycle back
-(`accepted → active → done | clamped | blocked | timeout`), so a script can await what *actually*
+(`accepted → active → done | clamped | blocked | timeout`), so a script can await what _actually_
 happened instead of guessing from telemetry:
 
 ```ts
 const id = teleop.nextActionId();
-teleop.sendAction({ "right_arm_shoulder_pan.pos": 30 }, id);   // tag the frame(s)
+teleop.sendAction({ "right_arm_shoulder_pan.pos": 30 }, id); // tag the frame(s)
 const status = await teleop.awaitAction(id, { timeoutMs: 5000 });
 // status.state: "done" | "clamped" | "blocked" | "timeout" (+ status.reason for blocked/timeout)
 ```
@@ -545,10 +652,14 @@ if (supportsCapability(teleop.robotInfo(), "pose_targets")) {
 Three contracts worth knowing:
 
 - **Capability-gated, three-valued.** A robot without `pose_targets` ignores the frame
-  *silently*, so `sendPose` **throws** on an explicitly missing capability rather than letting
+  _silently_, so `sendPose` **throws** on an explicitly missing capability rather than letting
   a script hang to its timeout. A legacy ack (no capabilities field at all) passes through —
-  probe-or-assume-legacy is the ack contract. The mock advertises its truthful set *without*
-  `pose_targets`, so `sendPose` against mock mode throws: that is the correct teaching, not a bug.
+  probe-or-assume-legacy is the ack contract. The mock **advertises `pose_targets` and serves
+  it** (its default capability set matches a healthy A3 gateway), so `sendPose` against mock
+  mode goes through the full `accepted -> active -> done` lifecycle — but the stock mock does
+  no IK: an accepted pose just nudges one joint so telemetry visibly responds. Protocol
+  rehearsal, not geometry. To rehearse the throw, trim the set:
+  `new MockDaemonSim({ capabilities: ["task_jog", "record"] })`.
 - **Terminal states come from observed motion**, never from the solver returning: the
   intermediate `active` means solved-and-tracking, and a pose that stops progressing ends
   `blocked` with the live Servo status named. There is no accepted-then-nothing state.
@@ -563,75 +674,86 @@ Three contracts worth knowing:
 
 ## Recording training data (on-robot episodes)
 
-`record(...)` drives the robot's **on-robot recorder** — the part of the robot that spools
-**full-quality** frames + full-rate telemetry + your commanded actions for policy training.
+Recording captures the robot's full-quality frames, observations and commanded
+actions. The browser stream is a preview; it is not the training copy.
 
-> **This is not a client-side capture.** What you're watching over WebRTC is a degraded
-> viewfinder (a low-res, network-throttled composite); it is deliberately never training data.
-> `record()` tells the *robot* to capture the good stuff locally. **Where the data goes:** when
-> you close a session and the robot next goes idle, it uploads to **your own private Hugging
-> Face dataset repo** — nothing is downloaded to your machine, and the live stream is never
-> stored. This is on-robot and cloud-bound by design; you drive it, you don't hold it.
-
-Recording is **opt-in per unit** (enabled at provisioning). A unit with recording turned off,
-or whose recorder is down, replies `{ok:false, error:"recorder unreachable"}` within ~1 s — a
-definite "no", never silence — so `record("status")` on connect is the cheap "can this unit
-record?" probe. The reply arrives via the `onRecord` option or `recordState()`.
+Use a fresh, read-only status request to discover review support:
 
 ```ts
-const teleop = new RemoteTeleop({
-  /* ...options as above... */
-  onRecord: (s) => {
-    if (!s.ok) return void console.warn("recorder:", s.error);   // e.g. "recorder unreachable"
-    console.log(s.recording ? `recording ${s.episode}` : "idle", `· ${s.freeGb ?? "?"} GB free`);
-  },
-});
-
-teleop.record("status");            // probe on connect (recordState() is null until the first reply)
-
-// One SESSION = one shippable dataset = N EPISODES (demos). Curate as you go:
-teleop.record("session_start", "fold the towel");  // open the dataset with a task label
-teleop.record("episode_start");     // ...drive a demo...
-teleop.record("episode_stop");      // keep this episode in the session
-// teleop.record("episode_discard");// ...or reject the one you just recorded (others stay)
-teleop.record("episode_start");     // next demo...
-teleop.record("episode_stop");
-teleop.record("session_end");       // close + keep; uploads when the robot next idles
-// teleop.record("session_discard");// or throw the whole session away
+const status = await teleop.recordStatus();
+if (status.reviewSupported) {
+  const recovered = await teleop.recordConfirmed("review_status");
+  // Restore any active/pending owned take before starting another recording.
+} else {
+  // Older L3 and L2 robots retain the legacy command flow below.
+}
 ```
 
-**Actions** (`record(action, task?)` — `task` is read only on `session_start`/`start`):
+`recordStatus()` sends one `status` request without a request ID and accepts a
+legacy status reply. Concurrent probes share one promise. No response within
+1.5 seconds is a connection/status error; it is not evidence that review is
+unsupported. Recorder refusals also remain errors. A successful reply with
+missing/false review support selects legacy recording. Discovery never starts,
+stops, or discards an episode and cannot acknowledge a mutation.
 
-| action | effect |
-|---|---|
-| `session_start` | Open a session (one dataset/bundle) with a `task` label; no episode yet. |
-| `episode_start` | Begin an episode (one demo) in the open session. |
-| `episode_stop` | Finalize the current episode, keeping it in the session. |
-| `episode_discard` | Drop the just-stopped (or in-progress) episode; other kept episodes stay. |
-| `session_end` | Close and keep the session; it uploads when the robot next idles. |
-| `session_discard` | Drop the whole open session. |
-| `status` | Query only, no state change — the "can this unit record?" probe. |
-| `start` / `stop` / `discard` | Legacy one-episode aliases (`start`{task} = `session_start`+`episode_start`; `stop` = `episode_stop`+`session_end`; `discard` = `session_discard`). |
+For a supporting robot, opt into durable review and target the stable ID:
 
-**`RecordState`** (the reply, one per command, via `onRecord` / `recordState()`):
+```ts
+await teleop.recordConfirmed("session_start", { task: "fold the towel" });
+const take = await teleop.recordConfirmed("episode_start", {
+  task: "fold the towel",
+  reviewRequired: true,
+});
+if (!take.episodeId) throw new Error("Robot omitted the review episode ID");
+// ...drive a demonstration...
+await teleop.recordConfirmed("episode_stop", { episodeId: take.episodeId });
+await teleop.recordConfirmed("episode_keep", { episodeId: take.episodeId });
+// Or episode_reject for that same ID; do not send both decisions.
+await teleop.recordConfirmed("session_end");
+```
 
-| Field | Meaning |
-|---|---|
-| `ok` | Command succeeded. `false` (with `error`) on refusal or an unreachable recorder. |
-| `recording` | An episode is currently recording. |
-| `episode` | `"<session>/episode-NNNN"` while recording (absent otherwise). |
-| `freeGb` | Spool disk headroom on the robot. |
-| `error` | Present only when `ok:false` — e.g. `"recorder unreachable"`, `"session already open"`, or a disk-low refusal. |
+Stop holds an opted-in take out of the upload queue. Acknowledged Keep releases
+it; acknowledged Reject removes it from shipping and quarantines it for cleanup.
+`recordConfirmed()` matches request IDs and retries the identical request.
+Never let an unrelated legacy reply acknowledge Keep, Reject, or another
+mutation. A mutation timeout has an uncertain result: recover status before
+issuing another mutation, particularly Start.
 
-Discovery today is by probe (`record("status")` → `ok` vs `recorder unreachable`); a future
-protocol bump advertises `record` as a capability in the handshake descriptor so you can
-show/hide the feature without probing.
+For robots without review support, keep using the one-shot legacy API:
 
-> **Status:** the SDK command surface and its round-trip against the robot recorder are
-> **bench-validated** — `session_start`/`episode_*`/`session_end`/`status` round-trip, and a
-> recording-disabled unit returns `recorder unreachable` within ~1 s. The full path to a
-> *trainable* dataset in your Hugging Face repo (idle-gated upload + off-robot assembly into a
-> LeRobotDataset) is **landing**; until then, recorded sessions accumulate as raw bundles.
+```ts
+teleop.record("session_start", "fold the towel");
+teleop.record("episode_start", "fold the towel");
+// ...drive a demonstration...
+teleop.record("episode_stop");
+// Keep is a local UI choice; Reject sends the legacy command:
+// teleop.record("episode_discard");
+teleop.record("session_end");
+```
+
+Legacy commands do not require review UUIDs or correlated replies and do not
+send `review_required`. Observe replies through `onRecord` / `recordState()`;
+there is no reliable acknowledgement/retry guarantee on those peers. Do not use
+`recordConfirmed()` as a legacy fallback simply by removing `review_required`:
+an old robot may execute Start without ever completing the correlated waiter.
+
+Legacy firmware semantics differ. Old L3 Stop immediately makes a take eligible
+for upload; its `episode_discard` finalizes an active take with a retained
+DISCARDED outcome and cannot delete an already-stopped take. L2 retains its
+existing session/discard behavior. The app labels this mode "Review unavailable
+on this robot" and does not guarantee deletion through legacy Reject. Session
+discard aliases must not substitute for targeted review deletion.
+
+Keep each take's recording mode through reconnects. A held modern take must wait
+for modern review support to return; it must never fall back to legacy discard.
+A legacy take cannot acquire a review hold after it was recorded. The SDK's
+existing `record()` API remains available to other clients such as VR workflows.
+
+`RecordState` includes `ok`, `error`, `recording`, optional `sessionOpen`,
+`episodesKept`, display-only `episode`, `freeGb`, and `stereo`. Review-capable
+replies additionally provide stable `episodeId`, `pendingReviews`,
+`activeReviewEpisodeId`, and `episodeRemoved`. `reviewSupported` is true only
+when explicitly advertised by the robot. A status response is not upload status.
 
 ## Streaming audio to the robot speaker
 
@@ -644,14 +766,20 @@ you supply the `MediaStreamTrack`; the SDK does not fetch, decode, or set levels
 // MediaStream sink only, never ctx.destination), and CAP THE LEVEL (see the caveat):
 const ctx = new AudioContext();
 const buf = await ctx.decodeAudioData(await (await fetch(url)).arrayBuffer());
-const src = ctx.createBufferSource(); src.buffer = buf;
-const gain = ctx.createGain(); gain.gain.value = 0.7;     // ← cap output level (see below)
+const src = ctx.createBufferSource();
+src.buffer = buf;
+const gain = ctx.createGain();
+gain.gain.value = 0.7; // ← cap output level (see below)
 const dest = ctx.createMediaStreamDestination();
-src.connect(gain); gain.connect(dest);
+src.connect(gain);
+gain.connect(dest);
 
 await teleop.sendClipAudio(dest.stream.getAudioTracks()[0]); // reserve uplink + start
 src.start();
-src.onended = () => { void teleop.sendClipAudio(null); ctx.close(); }; // hand uplink back / detach
+src.onended = () => {
+  void teleop.sendClipAudio(null);
+  ctx.close();
+}; // hand uplink back / detach
 ```
 
 **Requirements & caveats — read before you ship audio:**
@@ -673,10 +801,10 @@ src.onended = () => { void teleop.sendClipAudio(null); ctx.close(); }; // hand u
   the robot clamps downlink playback to `NORI_SPEAKER_GAIN` (default **0.7**) with a `volume`
   element before the sink, so no track you send can overdrive the speaker. This exists because a
   near-full-scale clip drives the speaker amp far harder than call speech and can brown out some
-  USB speaker hardware mid-stream. You *may* still attenuate client-side (defense-in-depth), but
+  USB speaker hardware mid-stream. You _may_ still attenuate client-side (defense-in-depth), but
   the guarantee lives on the robot; for loud playback also prefer a powered USB hub + a robust speaker.
 - **Speaker device must be name-stable** — set `NORI_SPEAKER` to a **dmix alias (`nori_out`) or
-  `hw:CARD=<name>`, never `hw:<number>`**. A device that re-enumerates comes back as a *new*
+  `hw:CARD=<name>`, never `hw:<number>`**. A device that re-enumerates comes back as a _new_
   card number, so a numbered device is unrecoverable after any reset.
 
 > The code sample above is the reference pattern (fetch/decode, gain-cap at `0.7`, and uplink
@@ -692,15 +820,15 @@ import { VrSession, DEFAULT_BINDINGS } from "@nori/sdk/vr";
 
 if (await VrSession.isSupported()) {
   const session = new VrSession({
-    teleop,                     // a started RemoteTeleop
-    videoEl: video,             // same element the robot stream is attached to
+    teleop, // a started RemoteTeleop
+    videoEl: video, // same element the robot stream is attached to
     onLog: (m) => console.log(m),
     onEnd: () => console.log("VR ended"),
   });
   // feed telemetry/currents in for the in-VR HUD + haptics:
   //   teleop options onTelemetry -> session.setTelemetry(t)
   //   teleop options onCurrents  -> session.setCurrents(c)
-  await session.start();        // enters immersive-vr
+  await session.start(); // enters immersive-vr
 }
 ```
 
@@ -719,26 +847,36 @@ class MySignaling implements SignalingTransport {
   async connect(h: SignalingHandlers) {
     // wire your transport to: h.onSdp, h.onIce, h.onRobotHere, h.onOpen
   }
-  sendReady(p: { mac?: string }) { /* broadcast 'ready' */ }
-  sendSdp(p) { /* broadcast our SDP answer */ }
-  sendIce(p) { /* broadcast a local ICE candidate */ }
-  sendBye() { /* best-effort 'leaving'; never throw */ }
-  async close() { /* tear down; idempotent */ }
+  sendReady(p: { mac?: string }) {
+    /* broadcast 'ready' */
+  }
+  sendSdp(p) {
+    /* broadcast our SDP answer */
+  }
+  sendIce(p) {
+    /* broadcast a local ICE candidate */
+  }
+  sendBye() {
+    /* best-effort 'leaving'; never throw */
+  }
+  async close() {
+    /* tear down; idempotent */
+  }
 }
 ```
 
 The robot side (`webrtc_robot.py`) must exchange the same named events (`sdp`, `ice`,
-`robot_here`, `ready`, `bye`). The event *shapes* are the `SdpPayload` / `IcePayload` /
+`robot_here`, `ready`, `bye`). The event _shapes_ are the `SdpPayload` / `IcePayload` /
 `RobotHerePayload` types exported from `@nori/sdk`.
 
 ## Entry points
 
-| Import | Contains | Extra dep |
-|---|---|---|
-| `@nori/sdk` | `RemoteTeleop`, navigation/telemetry/jog/keybind types, `SignalingTransport` contract, `NORI_PROTOCOL_VERSION` | none |
-| `@nori/sdk/vr` | `VrJogMapper`, `VrSession`, `DEFAULT_BINDINGS`, VR types | `three` |
-| `@nori/sdk/supabase` | `SupabaseSignaling` (reference transport) | `@supabase/supabase-js` |
-| `@nori/sdk/mock` | `createMockRobot`, `MockDaemonSim`, `createLoopbackSignaling` (dev/CI fake robot) | none |
+| Import               | Contains                                                                                                       | Extra dep               |
+| -------------------- | -------------------------------------------------------------------------------------------------------------- | ----------------------- |
+| `@nori/sdk`          | `RemoteTeleop`, navigation/telemetry/jog/keybind types, `SignalingTransport` contract, `NORI_PROTOCOL_VERSION` | none                    |
+| `@nori/sdk/vr`       | `VrJogMapper`, `VrSession`, `DEFAULT_BINDINGS`, VR types                                                       | `three`                 |
+| `@nori/sdk/supabase` | `SupabaseSignaling` (reference transport)                                                                      | `@supabase/supabase-js` |
+| `@nori/sdk/mock`     | `createMockRobot`, `MockDaemonSim`, `createLoopbackSignaling` (dev/CI fake robot)                              | none                    |
 
 ## License & lineage
 

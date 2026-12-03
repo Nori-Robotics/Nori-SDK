@@ -1,16 +1,20 @@
 export interface SdpPayload {
     type: "offer" | "answer";
     sdp: string;
+    session?: string;
 }
 export interface IcePayload {
     candidate: string;
     sdpMLineIndex: number | null;
+    session?: string;
 }
 export interface RobotHerePayload {
     nonce?: string;
 }
 export interface NackPayload {
-    reason?: "unauthorized" | (string & {});
+    reason?: "unauthorized" | "robot_held" | (string & {});
+    holder?: "task" | "operator" | (string & {});
+    tid?: string;
 }
 export type SignalingState = "open" | "error" | "timeout" | "closed";
 export interface SignalingHandlers {
@@ -35,7 +39,7 @@ export interface SignalingTransport {
     }): void;
     sendSdp(payload: SdpPayload): void;
     sendIce(payload: IcePayload): void;
-    sendBye(): void;
+    sendBye(session?: string): void;
     close(): Promise<void>;
     readonly room?: string;
 }

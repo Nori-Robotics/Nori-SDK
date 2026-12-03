@@ -11,4 +11,6 @@
 export { createMockRobot } from "./mock/robot";
 export { MockDaemonSim } from "./mock/sim";
 export { createLoopbackSignaling } from "./mock/loopback-signaling";
+// The mock robot's saved map (the room MockDaemonSim checks placements against).
+export * from "./mock/sim-map";
 //# sourceMappingURL=entry-mock.js.map

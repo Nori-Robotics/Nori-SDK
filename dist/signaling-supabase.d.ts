@@ -20,7 +20,7 @@ export declare class SupabaseSignaling implements SignalingTransport {
     }): void;
     sendSdp(payload: SdpPayload): void;
     sendIce(payload: IcePayload): void;
-    sendBye(): void;
+    sendBye(session?: string): void;
     close(): Promise<void>;
 }
 //# sourceMappingURL=signaling-supabase.d.ts.map

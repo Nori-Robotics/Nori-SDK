@@ -1,5 +1,6 @@
 export * from "./teleop";
 export * from "./videoQuality";
+export * from "./navigation-map";
 export * from "./robot-ops";
 export * from "./armPhase";
 export * from "./vr-ready";

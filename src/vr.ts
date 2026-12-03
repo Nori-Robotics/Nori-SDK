@@ -17,21 +17,46 @@
 // output into RemoteTeleop.setExternalJog / .command. No daemon or protocol change.
 
 import type { ExternalJog, RobotDescriptor } from "./teleop";
+import { zeroWristAngles, WRIST_JOINTS, type WristAngles } from "./wrist-anatomy";
 import {
-  wristAngles, wristTargets, zeroWristAngles, applyRomGain, WRIST_JOINTS,
-  type WristAngles, type Quat as AnatQuat,
-} from "./wrist-anatomy";
+  forearmRotation, handDelta, scaleRotation, solveWrist, targetTool, toolRotation,
+  type Mat3, type Quat4,
+} from "./wrist-ik";
 import {
   SwivelTracker, wristPoint, swivelOf, sideSign, SOLVED_JOINTS,
+  dampedWristPointStep, MAX_JOINT_SPEED_RAD_S, shoulderPoint,
   UPPER_ARM_M, FOREARM_M, type ArmQ, type Vec3,
 } from "./arm-kinematics";
+
+// A hand beyond the arm's reach aims at the nearest point just inside it, along
+// the shoulder-to-hand direction (2026-11-02). Unclamped, the exact solver
+// stepped along the line toward the hand while the damped fallback headed for
+// the closest reachable point, and at full extension the arm alternated between
+// the two every frame. One reachable target for both ends that.
+const REACH_INSET_M = 0.002;
+// `anchorReach` (the clutch pose's own reach) widens the band so a clutch taken
+// at full extension commands exactly the measured pose, never a pull-in.
+function clampToReach(target: Vec3, sign: number, anchorReach: number): Vec3 {
+  const S = shoulderPoint(sign);
+  const v: Vec3 = [target[0] - S[0], target[1] - S[1], target[2] - S[2]];
+  const d = Math.hypot(v[0], v[1], v[2]);
+  const max = Math.max(UPPER_ARM_M + FOREARM_M - REACH_INSET_M, anchorReach);
+  const min = Math.min(Math.abs(UPPER_ARM_M - FOREARM_M) + REACH_INSET_M, anchorReach);
+  if (d < 1e-9) return target;
+  const r = d > max ? max : d < min ? min : d;
+  if (r === d) return target;
+  return [S[0] + (v[0] * r) / d, S[1] + (v[1] * r) / d, S[2] + (v[2] * r) / d];
+}
 
 // Hand travel -> wrist-point travel. The A3 arm is a 0.61-scale human arm
 // (upper/forearm ratio 1.131 vs a human's ~1.11, matched to 2%), so a scaled
 // map makes its posture a geometrically SIMILAR copy of the operator's rather
 // than a distorted one, and keeps a full human reach inside the robot's 0.344 m
 // workspace instead of over-running it constantly.
-const WRIST_POINT_SCALE = 0.6;
+// Halved to 0.3 on 2026-11-02: once the arm stopped freezing, 0.6 at the
+// default "motion" 100% tracked unreasonably fast on hardware, and operators
+// settled on 50%. That is now the default; the slider still scales it live.
+const WRIST_POINT_SCALE = 0.3;
 
 // Fractions of the commanded step to try when the full one exceeds the solver's
 // per-tick joint ceiling. Halving rather than a fine search: each retry is a
@@ -209,6 +234,24 @@ const GRIPPER_RAMP_FLOOR = 0.3;
 // point — it is just no longer the dominant term. Legacy keeps 0.3 (frozen fleet).
 const GRIPPER_RAMP_FLOOR_CARTESIAN = 0.5;
 
+// CARTESIAN (A3) gripper, 2026-11-02: HOLD TO MOVE, ALTERNATING DIRECTION.
+// The old mapping closed whenever the trigger was up, so a held object was
+// squeezed for as long as the arm was clutched and the gateway's running target
+// kept the jaws pushing past wherever they stopped: it crushed a test box.
+// Now the trigger only moves the jaws while held; the first squeeze closes and
+// each release flips the next one. Releasing HOLDS the jaws where they are
+// (an absolute target at the measured position), so the grip never tightens
+// on its own. Opening and closing run at the same tuned speed. A squeeze with
+// the jaws already fully open closes, fully closed opens, so a press is never
+// spent pushing into a stop.
+const GRIP_PRESS_AT = 0.55;   // trigger hysteresis
+const GRIP_RELEASE_AT = 0.45;
+const GRIP_FULL_OPEN = 95;    // telemetry gripper.pos, 0 closed .. 100 open
+const GRIP_FULL_CLOSED = 5;
+// The hold rides control.action, which the stream throttles to ~50 Hz and drops
+// under congestion; repeating it for a few frames makes one lost send harmless.
+const GRIP_HOLD_FRAMES = 6;
+
 // User-tunable sensitivity (the web UI exposes these as sliders — VrJogMapper.setTuning).
 // Everything here scales the hardware-tuned constants above; the defaults reproduce them
 // exactly, so an untouched slider changes nothing.
@@ -221,11 +264,27 @@ export interface VrTuning {
   // Fraction of the daemon's full jog rate for OPENING, (0..1]. Close is derived
   // (GRIPPER_CLOSE_FACTOR× this, capped at 1) — deliberately not tunable on its own.
   gripperOpenRate?: number;
+  // Cartesian robots (A3): how many degrees the gripper turns per degree the hand
+  // turns, about the hand's own axis of rotation. 1 = strict mirror. Scales the
+  // angle only, so the direction of rotation is right at any value.
+  wristGain?: number;
 }
 type ResolvedTuning = Required<VrTuning>;
+// 1.0 (2026-11-02, was 1.5 the same day). On hardware 1.5 made the wrist far
+// livelier than translation: the gripper's 18 cm lever turns every wrist degree
+// into ~3 mm at the jaws, so even 1:1 reads larger than the hand's own motion.
+// Tunable live from the VR settings ("wrist") for operators who want reach.
+const WRIST_GAIN_DEFAULT = 1.0;
+// servo.yaml joint_limit_margins (0.05) plus a hair, so a target at the edge of
+// what we send never lands inside the band where Servo stops the joint.
+const SERVO_LIMIT_MARGIN_RAD = 0.06;
+// TEMP debug trace after each clutch engage: ~1 s at 72-90 Hz, every 8th frame.
+const TRACE_FRAMES = 80;
+const TRACE_EVERY = 8;
 const DEFAULT_TUNING: ResolvedTuning = {
   sensitivity: 1,
   gripperOpenRate: GRIPPER_OPEN_RATE,
+  wristGain: WRIST_GAIN_DEFAULT,
 };
 // Fill defaults + clamp. Shared by the mapper and the in-VR tuning panel (vr-session.ts),
 // so a value can never exceed the daemon's full jog rate or zero out, whichever UI set it.
@@ -233,6 +292,7 @@ export function resolveTuning(t?: VrTuning): Required<VrTuning> {
   return {
     sensitivity: clamp(t?.sensitivity ?? DEFAULT_TUNING.sensitivity, 0.1, 3),
     gripperOpenRate: clamp(t?.gripperOpenRate ?? DEFAULT_TUNING.gripperOpenRate, 0.05, 1),
+    wristGain: clamp(t?.wristGain ?? DEFAULT_TUNING.wristGain, 0.5, 2.5),
   };
 }
 // Trigger held = + = open (tunable, ramped by how open the jaws already are); released =
@@ -314,25 +374,40 @@ class HandState {
   // the same words the robot's axes use, so the two halves of the diagnostic
   // can be compared without anyone doing sign arithmetic in their head.
   posProbe: [number, number, number] = [0, 0, 0];
-  // --- anatomical wrist, absolute path (cartesian robots only) ---------------
-  // Captured ONCE on the clutch engage edge: the operator's hand orientation,
-  // and the robot's own measured wrist angles at that instant. Every frame after
-  // that, the target is anchorJoints + wristAngles(now, anchorRef) — recomputed
-  // from the current quaternion, never accumulated. That is what makes this
-  // immune to the drift, the wrap-around, and the gravity ratchet that every
-  // integrate-and-leash path on this robot shares.
+  // --- wrist, absolute orientation-matching path (cartesian robots only) -----
+  // Captured ONCE on the clutch engage edge: the hand's orientation, the robot's
+  // measured wrist angles, and the TOOL orientation those angles put the gripper
+  // in. Every frame after that the gripper is asked to have rotated in the world
+  // exactly as the hand has, and the wrist joints are solved for it against the
+  // forearm the arm is in that frame (wrist-ik.ts). Recomputed from the current
+  // quaternion, never accumulated.
   //
-  // Anchoring rather than mapping absolutely is the no-lurch guard: the gateway
-  // applies `action` with no server-side slew, so an unanchored first frame
-  // would snap the wrist from wherever the robot was to wherever the hand
-  // happened to be. It also dissolves the "controller held aloft is not the
-  // robot's zero" problem with no hard-coded ready offset on either side — the
-  // correspondence is established wherever the operator clutches.
-  private anchorRef: AnatQuat | null = null;
+  // Anchoring is the no-lurch guard: the gateway applies `action` with no
+  // server-side slew, so the first engaged frame must command exactly the wrist
+  // the robot already has, which a zero hand delta does by construction.
+  private anchorHand: Quat4 | null = null;
+  private anchorTool: Mat3 | null = null;
+  // Control yaw at the clutch. A recenter mid-clutch must not re-express a hand
+  // rotation already in progress in a new frame, which would jump the wrist.
+  private anchorYaw = 0;
+  private prevDelta: Quat4 | null = null;
+  // TEMP debug (2026-11-02, grip-press jerk): frames left in the post-engage
+  // trace. VrJogMapper.wristActionFor emits a line every TRACE_EVERY frames.
+  traceLeft = 0;
+  traceFrame = 0;
+  get anchorWrist(): WristAngles | null { return this.anchorJoints; }
+  /** Hand rotation since the clutch, degrees (from the last handDelta). */
+  get handTurnDeg(): number {
+    const d = this.prevDelta;
+    if (!d) return 0;
+    return (2 * Math.atan2(Math.hypot(d[0], d[1], d[2]), d[3]) * 180) / Math.PI;
+  }
   private anchorJoints: WristAngles | null = null;
-  // Last decomposition clear of the flexion pole. AT the pole pronation and
-  // deviation are not separable, so those two hold here rather than spin.
-  private lastGoodWrist: WristAngles = zeroWristAngles();
+  // Last UNCLAMPED wrist solution, the starting point of the next solve. Keeps
+  // the joints on one continuous solution through the flexion pole and past
+  // the joint limits.
+  private prevWrist: WristAngles | null = null;
+  private sign = 1;
   // --- absolute arm (cartesian robots only) ---------------------------------
   // The operator's HAND drives the robot's WRIST POINT, not its TCP. That is the
   // whole of step 2 (2026-09-07): the A3 wrist is not spherical -- 180 mm from
@@ -349,6 +424,7 @@ class HandState {
   private anchorHandPos: [number, number, number] | null = null;
   private anchorWristPoint: Vec3 | null = null;
   private armSeed: ArmQ | null = null;
+  private anchorReach = 0;
   private swivel: SwivelTracker | null = null;
   /** Why the arm held this frame, "" when it moved. Surfaced in the HUD. */
   armHold = "";
@@ -366,15 +442,64 @@ class HandState {
 
   // Drop all baselines so a fresh squeeze re-establishes them with no jump (used on
   // clutch release AND on forced re-clutch after a safe-hold — re-clutch-on-resume).
+  // --- gripper: hold to move, alternating direction (cartesian robots) -------
+  private gripPressed = false;
+  private gripDir: 1 | -1 = -1;        // direction of the press in progress
+  private gripNextDir: 1 | -1 = -1;    // the first squeeze closes
+  private gripLastPos: number | null = null;
+  private gripHoldPos: number | null = null;
+  private gripHoldFrames = 0;
+
+  /** This frame's gripper rate. Call once per frame for the hand. */
+  gripperCmd(trigger: number, t: ResolvedTuning, gripperPos: number | null, cartesian: boolean): number {
+    if (!cartesian) return gripperRate(trigger, t, gripperPos, cartesian);
+    this.gripLastPos = gripperPos;
+    const pressed = this.gripPressed ? trigger > GRIP_RELEASE_AT : trigger >= GRIP_PRESS_AT;
+    if (pressed && !this.gripPressed) {
+      let dir = this.gripNextDir;
+      if (gripperPos != null) {
+        if (gripperPos >= GRIP_FULL_OPEN) dir = -1;
+        else if (gripperPos <= GRIP_FULL_CLOSED) dir = 1;
+      }
+      this.gripDir = dir;
+    } else if (!pressed && this.gripPressed) {
+      this.endGripPress();
+    }
+    this.gripPressed = pressed;
+    return pressed ? this.gripDir * t.gripperOpenRate : 0;
+  }
+
+  private endGripPress() {
+    this.gripNextDir = this.gripDir === 1 ? -1 : 1;
+    if (this.gripLastPos != null) {
+      this.gripHoldPos = this.gripLastPos;
+      this.gripHoldFrames = GRIP_HOLD_FRAMES;
+    }
+  }
+
+  /** The hold target to send this frame (gripper.pos, 0..100), if any. */
+  takeGripHold(): number | null {
+    if (this.gripHoldFrames <= 0 || this.gripHoldPos == null) return null;
+    this.gripHoldFrames--;
+    return this.gripHoldPos;
+  }
+
+  /** Which way the next squeeze will move the jaws (HUD). */
+  get nextGripDir(): "open" | "close" { return this.gripNextDir === 1 ? "open" : "close"; }
+
   release() {
+    // Letting go of the clutch mid-squeeze ends the squeeze: hold and flip.
+    if (this.gripPressed) { this.endGripPress(); this.gripPressed = false; }
     this.engaged = false;
     this.prevPos = null;
     this.prevQuat = null;
     this.probe = [0, 0, 0];      // each squeeze measures one gesture
     this.posProbe = [0, 0, 0];
-    this.anchorRef = null;       // next squeeze re-anchors the wrist
+    this.anchorHand = null;      // next squeeze re-anchors the wrist
+    this.anchorTool = null;
+    this.prevDelta = null;
     this.anchorJoints = null;
-    this.lastGoodWrist = zeroWristAngles();
+    this.prevWrist = null;
     this.anchorHandPos = null;   // ...and the arm
     this.anchorWristPoint = null;
     this.armSeed = null;
@@ -392,6 +517,7 @@ class HandState {
   armAbsolute(
     cur: [number, number, number] | null | undefined,
     controlYaw: number, dt: number, sens: number,
+    armLimits?: readonly (readonly [number, number])[] | null,
   ): ArmQ | null {
     if (!this.engaged || !cur || !this.anchorHandPos || !this.anchorWristPoint
         || !this.swivel) return null;
@@ -407,11 +533,11 @@ class HandState {
     const k = WRIST_POINT_SCALE * sens;
     // Arm-mount frame is REP-103: +x forward, +y left, +z up. Same sign
     // convention the jog vocabulary used, so "forward" keeps meaning forward.
-    const target: Vec3 = [
+    const target: Vec3 = clampToReach([
       this.anchorWristPoint[0] + -fwdBack * k,
       this.anchorWristPoint[1] + -lat * k,
       this.anchorWristPoint[2] + up * k,
-    ];
+    ], this.swivel.sign, this.anchorReach);
     // LAG, DO NOT REFUSE (2026-09-07). The solver enforces a per-tick joint-step
     // ceiling, and near a singularity the joint travel per millimetre explodes.
     // Measured against the URDF: at the arm's PARK pose (elbow 5 deg, 99.9% of
@@ -438,7 +564,11 @@ class HandState {
         from[1] + (target[1] - from[1]) * frac,
         from[2] + (target[2] - from[2]) * frac,
       ];
-      solved = this.swivel.solve(partial, this.swivel.value, dt, this.armSeed);
+      // Calibrated limits, not the solver's generic ones: a solution in the gap
+      // (e.g. 1005's right shoulder_roll stops at 1.46, the generic bound is
+      // 1.66) would be clamped on the wire, and the wrist would then be solved
+      // against a forearm pose the arm never reaches.
+      solved = this.swivel.solve(partial, this.swivel.value, dt, this.armSeed, armLimits ?? undefined);
       if (solved) {
         // Only worth telling the operator when the arm is well behind the hand.
         this.armHold = frac < 0.5 ? `lagging (${(frac * 100).toFixed(0)}% of step)` : "";
@@ -446,14 +576,26 @@ class HandState {
       }
     }
     if (!solved) {
+      // TRACK, DO NOT HOLD (2026-11-02). Holding here froze the arm in ~2 of
+      // every 3 engaged seconds on 1005, then released it in a rush. Take one
+      // damped step toward the target instead: same per-tick joint ceiling,
+      // never a jump, and it extends toward an out-of-reach hand rather than
+      // stopping short. See dampedWristPointStep.
       const reach = Math.hypot(
         target[0] - this.anchorWristPoint[0],
         target[1] - this.anchorWristPoint[1],
         target[2] - this.anchorWristPoint[2]);
       this.armHold = this.swivel.blockedBy === null
-        ? `unreachable (${reach.toFixed(2)}m from anchor)`
-        : `singular (needs ${(this.swivel.blockedBy * 180 / Math.PI).toFixed(0)} deg step)`;
-      return this.armSeed;
+        ? `reach limit (${reach.toFixed(2)}m from anchor), tracking damped`
+        : `near singular (needs ${(this.swivel.blockedBy * 180 / Math.PI).toFixed(0)} deg step), tracking damped`;
+      const q = dampedWristPointStep(
+        this.armSeed!, target, MAX_JOINT_SPEED_RAD_S * Math.max(dt, 1e-3), this.swivel.sign,
+        armLimits ?? undefined);
+      this.armSeed = q;
+      // Re-latch the swivel to where the arm now is, so the exact solver picks
+      // up continuously from here once a solution is within reach again.
+      this.swivel.reset(swivelOf(q, this.swivel.sign));
+      return q;
     }
     this.armSeed = solved.q;
     return solved.q;
@@ -464,6 +606,8 @@ class HandState {
     this.anchorHandPos = handPos;
     if (!q) { this.anchorWristPoint = null; this.armSeed = null; this.swivel = null; return; }
     this.anchorWristPoint = wristPoint(q[0], q[1], q[2], q[3], sign);
+    const S = shoulderPoint(sign), A = this.anchorWristPoint;
+    this.anchorReach = Math.hypot(A[0] - S[0], A[1] - S[1], A[2] - S[2]);
     this.armSeed = [...q] as ArmQ;
     // Seeded from the elbow the arm is ALREADY in, so squeezing the clutch does
     // not snap the elbow to a nominal swivel.
@@ -478,31 +622,30 @@ class HandState {
    */
   wristAbsolute(
     cur: Quat | null | undefined,
-    limits?: Partial<Record<(typeof WRIST_JOINTS)[number], readonly [number, number]>>,
+    limits: Partial<Record<(typeof WRIST_JOINTS)[number], readonly [number, number]>> | undefined,
+    forearmQ: ArmQ | null,
+    gain: number,
   ): WristAngles | null {
-    if (!this.engaged || !cur || !this.anchorRef || !this.anchorJoints) return null;
-    const { angles, gimbal } = wristAngles(
-      { x: cur[0], y: cur[1], z: cur[2], w: cur[3] }, this.anchorRef);
-    if (gimbal) {
-      angles.forearm_yaw = this.lastGoodWrist.forearm_yaw;
-      angles.wrist_roll = this.lastGoodWrist.wrist_roll;
-    } else {
-      this.lastGoodWrist = angles;
-    }
-    // ROM gain BEFORE composing: deviation is amplified to cover a joint range
-    // the human wrist cannot reach 1:1 (see applyRomGain).
+    if (!this.engaged || !cur || !forearmQ || !this.anchorHand || !this.anchorTool
+        || !this.anchorJoints || !this.prevWrist) return null;
+    const delta = handDelta(cur as Quat4, this.anchorHand, this.prevDelta);
+    this.prevDelta = delta;
+    const target = targetTool(this.anchorTool, scaleRotation(delta, gain), this.anchorYaw);
+    const { angles, free } = solveWrist(
+      forearmRotation(forearmQ, this.sign), target, this.prevWrist, limits);
+    this.prevWrist = free; // unclamped: see solveWrist, "no wrap at a limit"
+    const deg = (r: number) => (r * 180) / Math.PI;
     this.lastWristDeltaDeg = {
-      forearm_yaw: (angles.forearm_yaw * 180) / Math.PI,
-      wrist_pitch: (angles.wrist_pitch * 180) / Math.PI,
-      wrist_roll: (angles.wrist_roll * 180) / Math.PI,
+      forearm_yaw: deg(angles.forearm_yaw - this.anchorJoints.forearm_yaw),
+      wrist_pitch: deg(angles.wrist_pitch - this.anchorJoints.wrist_pitch),
+      wrist_roll: deg(angles.wrist_roll - this.anchorJoints.wrist_roll),
     };
-    const out = wristTargets(this.anchorJoints, applyRomGain(angles), limits);
     this.lastWristTargetDeg = {
-      forearm_yaw: (out.forearm_yaw * 180) / Math.PI,
-      wrist_pitch: (out.wrist_pitch * 180) / Math.PI,
-      wrist_roll: (out.wrist_roll * 180) / Math.PI,
+      forearm_yaw: deg(angles.forearm_yaw),
+      wrist_pitch: deg(angles.wrist_pitch),
+      wrist_roll: deg(angles.wrist_roll),
     };
-    return out;
+    return angles;
   }
 
   // Returns the arm jog rates for this hand, or null when the clutch is released
@@ -519,6 +662,9 @@ class HandState {
     armAnchor: ArmQ | null,
     sign: number,
   ): Record<string, number> | null {
+    // Latest jaw position first, so a clutch release below holds where the jaws
+    // ARE, not where they were on the last frame the gripper logic ran.
+    this.gripLastPos = gripperPos;
     if (!f) { this.release(); return null; }
 
     // Clutch with hysteresis. Released -> hold (zero) and forget baselines so the next
@@ -544,13 +690,19 @@ class HandState {
       // wrist right now, so the first commanded target equals where the arm
       // already is and the correspondence starts wherever the operator clutched.
       const q = (f.orientation as Quat | null | undefined) ?? null;
-      this.anchorRef = q ? { x: q[0], y: q[1], z: q[2], w: q[3] } : null;
+      this.sign = sign;
       this.anchorJoints = wristAnchor;
-      this.lastGoodWrist = zeroWristAngles();
+      this.anchorHand = q ? ([...q] as Quat4) : null;
+      this.anchorYaw = controlYaw;
+      this.prevDelta = null;
+      this.traceLeft = TRACE_FRAMES;
+      this.traceFrame = 0;
+      this.anchorTool = wristAnchor && armAnchor ? toolRotation(armAnchor, wristAnchor, sign) : null;
+      this.prevWrist = wristAnchor ? { ...wristAnchor } : null;
       // ...and the arm, to the wrist point the robot is ALREADY at, so the first
       // commanded target is exactly where it stands.
       this.anchorArm(cur, armAnchor, sign);
-      return gripperOnly(f.trigger, tuning, gripperPos, cartesian);
+      return gripperOnly(this.gripperCmd(f.trigger, tuning, gripperPos, cartesian), cartesian);
     }
 
     // World-frame metre deltas, rotated into the CONTROL frame (yaw set at recenter) before
@@ -593,7 +745,7 @@ class HandState {
          || Math.abs(vrZ) > JUMP_POS);
     if (glitch) {
       this.prevPos = cur;
-      return gripperOnly(f.trigger, tuning, gripperPos, cartesian);
+      return gripperOnly(this.gripperCmd(f.trigger, tuning, gripperPos, cartesian), cartesian);
     }
     this.prevPos = cur;
 
@@ -718,9 +870,9 @@ class HandState {
     const cap = cartesian ? VR_MAX_RATE_CARTESIAN : VR_MAX_RATE;
     for (const k of Object.keys(arm)) if (k !== "gripper") arm[k] = capRate(arm[k], cap);
 
-    // Binary gripper trigger (reference: 45 if trigger>0.5 else 0). Through the daemon's
-    // jog accumulator/clamp, + drives toward the 45° target (jaws open), − toward 0 (closed).
-    arm.gripper = gripperRate(f.trigger, tuning, gripperPos, cartesian);
+    // Gripper: legacy = binary trigger (reference: 45 if trigger>0.5 else 0); cartesian =
+    // hold to move, alternating direction (see GRIP_PRESS_AT). + opens, − closes.
+    arm.gripper = this.gripperCmd(f.trigger, tuning, gripperPos, cartesian);
 
     return arm;
   }
@@ -736,12 +888,9 @@ function zeroArm(cartesian: boolean): Record<string, number> {
     ? { gripper: 0 }
     : { shoulder_pan: 0, x: 0, y: 0, pitch: 0, wrist_roll: 0, gripper: 0 };
 }
-function gripperOnly(
-  trigger: number, tuning: ResolvedTuning, gripperPos: number | null,
-  cartesian: boolean,
-): Record<string, number> {
+function gripperOnly(rate: number, cartesian: boolean): Record<string, number> {
   const a = zeroArm(cartesian);
-  a.gripper = gripperRate(trigger, tuning, gripperPos, cartesian); // binary, ramped
+  a.gripper = rate;
   return a;
 }
 
@@ -901,6 +1050,19 @@ export class VrJogMapper {
     return out as Partial<Record<(typeof WRIST_JOINTS)[number], readonly [number, number]>>;
   }
 
+  // This robot's calibrated bounds for the four solved joints, inset by the
+  // Servo margin, or null when it does not advertise them all.
+  private armLimits(side: string): [number, number][] | null {
+    const out: [number, number][] = [];
+    for (const joint of SOLVED_JOINTS) {
+      const si = this.descriptor?.ranges_si?.[`${side}_arm_${joint}.pos`];
+      if (!si) return null;
+      const lo = si[0] + SERVO_LIMIT_MARGIN_RAD, hi = si[1] - SERVO_LIMIT_MARGIN_RAD;
+      out.push(hi > lo ? [lo, hi] : [si[0], si[1]]);
+    }
+    return out;
+  }
+
   // One hand's absolute wrist as normalized `control.action` keys. Empty unless
   // this robot speaks the cartesian vocabulary AND advertises ranges_si: without
   // the SI bounds a normalized target would command an arbitrary real angle,
@@ -916,19 +1078,43 @@ export class VrJogMapper {
       if (!si) return;
       const span = si[1] - si[0];
       if (!span) return;
+      // Stay out of Servo's stopping band. Servo halts a joint within
+      // joint_limit_margins (0.05 rad) of its URDF limit, and on a calibrated
+      // unit the URDF limit IS this range. Targets clamped to the range end
+      // pinned joints there continuously (1005, 2026-11-02: ~33 stops/s).
+      const lo = si[0] + SERVO_LIMIT_MARGIN_RAD, hi = si[1] - SERVO_LIMIT_MARGIN_RAD;
+      if (hi > lo) radians = Math.max(lo, Math.min(hi, radians));
       const norm = ((radians - si[0]) / span) * 200 - 100;
       out[key] = Math.max(-100, Math.min(100, norm));
     };
-    const targets = hand.wristAbsolute(
-      (f?.orientation as Quat | null | undefined) ?? null, this.wristLimits(side));
-    if (targets) for (const joint of WRIST_JOINTS) put(joint, targets[joint]);
     // The four proximal joints, solved client-side from the wrist-point target.
     // Sent in the SAME action frame as the wrist so the arm and the hand arrive
     // together — split across two frames they would be one tick out of step,
     // which at 50 Hz is a visible wobble at the gripper.
     const q = hand.armAbsolute(
-      f?.position ?? null, this.controlYaw, this.frameDt, this.tuning.sensitivity ?? 1);
+      f?.position ?? null, this.controlYaw, this.frameDt, this.tuning.sensitivity ?? 1,
+      this.armLimits(side));
     if (q) SOLVED_JOINTS.forEach((joint, i) => put(joint, q[i]));
+    // The wrist is solved AFTER the arm, against the forearm this frame commands
+    // (or the measured one when the arm is not being driven), so the gripper
+    // keeps the hand's world orientation while the arm moves under it.
+    const targets = hand.wristAbsolute(
+      (f?.orientation as Quat | null | undefined) ?? null, this.wristLimits(side),
+      q ?? this.measured[side]?.q ?? null, this.tuning.wristGain);
+    if (targets) for (const joint of WRIST_JOINTS) put(joint, targets[joint]);
+    if (hand.traceLeft > 0) {
+      if (hand.traceFrame % TRACE_EVERY === 0) {
+        const f3 = (w: WristAngles | null | undefined) => w
+          ? `${w.forearm_yaw.toFixed(3)},${w.wrist_pitch.toFixed(3)},${w.wrist_roll.toFixed(3)}` : "-";
+        const fq = (v: readonly number[] | null | undefined) => v ? v.map((x) => x.toFixed(3)).join(",") : "-";
+        this.trace.push(
+          `vr-engage ${side} f=${hand.traceFrame} hand=${hand.handTurnDeg.toFixed(1)}deg`
+          + ` anchorW=${f3(hand.anchorWrist)} cmdW=${f3(targets)} measW=${f3(this.measured[side]?.wrist)}`
+          + ` cmdQ=${fq(q)} measQ=${fq(this.measured[side]?.q)} gain=${this.tuning.wristGain}`);
+      }
+      hand.traceFrame++;
+      hand.traceLeft--;
+    }
     return out;
   }
 
@@ -961,6 +1147,20 @@ export class VrJogMapper {
   // Which arms are under active clutch this frame. VR is dual-arm (each controller drives its
   // own arm), so unlike the keyboard's single `settings.arm` there's no one "active" arm —
   // the 3D robot highlights whichever arm(s) you're actually commanding.
+  // TEMP debug: lines queued by the post-engage trace; the session ships them
+  // to the robot journal via RemoteTeleop.clientLog.
+  private trace: string[] = [];
+  drainTrace(): string[] {
+    const out = this.trace;
+    this.trace = [];
+    return out;
+  }
+
+  /** Which way each hand's next gripper squeeze moves the jaws (cartesian). */
+  nextGripperDirs(): { left: "open" | "close"; right: "open" | "close" } {
+    return { left: this.left.nextGripDir, right: this.right.nextGripDir };
+  }
+
   engagedArms(): { left: boolean; right: boolean } {
     return { left: this.left.isEngaged, right: this.right.isEngaged };
   }
@@ -996,6 +1196,13 @@ export class VrJogMapper {
       ...this.wristActionFor("left", this.left, frame.left),
       ...this.wristActionFor("right", this.right, frame.right),
     };
+    // A released gripper squeeze holds the jaws where they are (cartesian only).
+    if (this.cartesian) {
+      for (const [side, hand] of [["left", this.left], ["right", this.right]] as const) {
+        const hold = hand.takeGripHold();
+        if (hold != null) action[`${side}_arm_gripper.pos`] = clamp(hold, 0, 100);
+      }
+    }
     const base = baseFromThumb(frame.right);
     const c = frame.controls;
     const leftLift = liftFromControls(c?.leftLiftUp, c?.leftLiftDown);

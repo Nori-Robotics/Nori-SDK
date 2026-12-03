@@ -34,7 +34,7 @@ export declare function elbowPosition(target: Vec3, swivel: number, sign?: numbe
  * what makes consecutive calls continuous instead of hopping between mirror
  * configurations. Branch-hopping is exactly what KDL's random restarts did.
  */
-export declare function solveWristPoint(target: Vec3, swivel?: number, seed?: ArmQ | null, sign?: number): ArmQ | null;
+export declare function solveWristPoint(target: Vec3, swivel?: number, seed?: ArmQ | null, sign?: number, limits?: readonly (readonly [number, number])[]): ArmQ | null;
 export declare const MAX_JOINT_SPEED_RAD_S = 2;
 /** Smoothed swivel state. Call solve() once per control tick. */
 export declare class SwivelTracker {
@@ -50,7 +50,7 @@ export declare class SwivelTracker {
      * the next tick starts where this one ended rather than snapping back to
      * `preferred` and re-hopping.
      */
-    solve(target: Vec3, preferred: number, dt: number, seed?: ArmQ | null): {
+    solve(target: Vec3, preferred: number, dt: number, seed?: ArmQ | null, limits?: readonly (readonly [number, number])[]): {
         q: ArmQ;
         swivel: number;
     } | null;
@@ -65,4 +65,5 @@ export declare function wristPoint(q1: number, q2: number, q3: number, q4: numbe
  *  this keeps the elbow where it is instead of snapping to a nominal swivel the
  *  instant the operator squeezes the clutch. */
 export declare function swivelOf(q: ArmQ, sign?: number): number;
+export declare function dampedWristPointStep(seed: ArmQ, target: Vec3, maxStep: number, sign?: number, limits?: readonly (readonly [number, number])[]): ArmQ;
 //# sourceMappingURL=arm-kinematics.d.ts.map

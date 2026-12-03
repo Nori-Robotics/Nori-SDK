@@ -42,6 +42,7 @@ export function createMockRobot(opts) {
     let drawTimer = null;
     let offerDebounce = null;
     let generation = 0;
+    let sessionToken = null;
     let negotiatingSince = 0;
     let pendingIce = [];
     let nonce = "mock-nonce-1";
@@ -124,7 +125,12 @@ export function createMockRobot(opts) {
         negotiatingSince = performance.now(); // guards against retry-driven teardown (sessionBusy)
         log("mock robot: building session (fresh peer + offer)");
         pc = new RTCPeerConnection(); // no ICE servers: in-page host candidates connect directly
-        if (opts?.video !== false && typeof document !== "undefined") {
+        if (opts?.video !== false && opts?.videoStream) {
+            const stream = opts.videoStream;
+            for (const track of stream.getVideoTracks())
+                pc.addTrack(track, stream);
+        }
+        else if (opts?.video !== false && typeof document !== "undefined") {
             if (!canvas) {
                 canvas = document.createElement("canvas");
                 const n = (sim.descriptor.cameras ?? ["front"]).length;
@@ -181,7 +187,9 @@ export function createMockRobot(opts) {
         if (gen !== generation || !pc)
             return; // torn down while negotiating
         await pc.setLocalDescription(offer);
-        port.sendSdp({ type: "offer", sdp: offer.sdp ?? "" });
+        // Like the real gateway: a per-session token in the offer; a bye that carries another one is not ours.
+        sessionToken = Math.random().toString(36).slice(2, 14);
+        port.sendSdp({ type: "offer", sdp: offer.sdp ?? "", session: sessionToken });
     };
     // Debounced: the open+robot_here double-ready (and the 2 s retry) collapse to one offer.
     const scheduleOffer = () => {
@@ -279,7 +287,11 @@ export function createMockRobot(opts) {
         }
         void pc.addIceCandidate(cand).catch(() => { });
     });
-    port.onBye(() => {
+    port.onBye((session) => {
+        if (session && sessionToken && session !== sessionToken) {
+            log("mock robot: bye from another session — ignored");
+            return;
+        }
         log("mock robot: operator bye");
         teardownSession();
     });

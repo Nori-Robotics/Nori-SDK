@@ -1,5 +1,19 @@
 import { type VrTuning } from "./vr";
 import type { RemoteTeleop, TelemetryView } from "./teleop";
+/**
+ * Which poke zone a fingertip at (x, y) hits, in the panel's local metres, or "".
+ * A tip inside a button's DRAWN rect always hits that button. Only in the slack
+ * margin around the rects does the nearest EDGE decide. Nearest CENTRE was wrong:
+ * a tip in the bottom corner of the wide Record pill is nearer Discard's centre
+ * than Record's, so a poke you could see landing on Record deleted the last take.
+ */
+export declare function pickPokeZone(x: number, y: number, zones: readonly {
+    id: string;
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+}[], margin: number): string;
 type Hand = "left" | "right";
 export interface VrButtonRef {
     hand: Hand;

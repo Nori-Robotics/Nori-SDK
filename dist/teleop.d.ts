@@ -1,5 +1,6 @@
 import type { SignalingTransport } from "./signaling";
 import { type VideoNetState } from "./videoQuality";
+import { type MapPoint, type NavigationMap } from "./navigation-map";
 export type ControlMode = "cylindrical" | "joint";
 export type ArmSide = "left" | "right";
 export interface ExternalJog {
@@ -61,7 +62,13 @@ export interface DaemonStatus {
     activation_detail?: string;
 }
 export type ConnectPhase = "idle" | "joining" | "waiting" | "negotiating" | "connected" | "failed";
-export type ConnectFailure = "signaling_unreachable" | "robot_not_responding" | "ice_failed" | "negotiation_failed" | "session_rejected";
+export type ConnectFailure = "signaling_unreachable" | "robot_not_responding" | "ice_failed" | "negotiation_failed" | "session_rejected" | "robot_held" | "evicted";
+export interface RobotAlert {
+    code: string;
+    severity: string;
+    active: boolean;
+    message: string;
+}
 export interface ConnectStatus {
     phase: ConnectPhase;
     reason?: ConnectFailure;
@@ -147,7 +154,19 @@ export interface PolicyStreamStatus {
     dropped?: number;
     error?: string;
 }
+export type RecordAction = "session_start" | "episode_start" | "episode_stop" | "episode_discard" | "session_end" | "session_discard" | "start" | "stop" | "discard" | "discard_last" | "status" | "review_status" | "episode_keep" | "episode_reject";
+export interface PendingEpisodeReview {
+    episodeId: string;
+    task: string;
+    decision?: "keep" | "reject";
+}
 export interface RecordState {
+    requestId?: string;
+    episodeId?: string;
+    episodeRemoved?: boolean;
+    reviewSupported?: boolean;
+    pendingReviews?: PendingEpisodeReview[];
+    activeReviewEpisodeId?: string;
     ok: boolean;
     recording: boolean;
     sessionOpen?: boolean;
@@ -157,10 +176,42 @@ export interface RecordState {
     stereo?: boolean;
     error?: string;
 }
-export type NavigationState = "idle" | "starting" | "navigating" | "canceling" | "succeeded" | "canceled" | "aborted" | "failed" | "unavailable" | (string & {});
+export type NavigationState = "idle" | "preparing" | "starting" | "navigating" | "canceling" | "succeeded" | "canceled" | "aborted" | "failed" | "unavailable" | (string & {});
 export interface WaypointSummary {
     name: string;
     savedAtUnix: number;
+    /**
+     * Pose on the saved map (metres, radians; see navigation-map.ts). Present on robots
+     * that advertise `navigation_map`.
+     */
+    pose?: MapPoint;
+    /**
+     * How the pose was captured: "driven" (the robot stood there), "exploration"
+     * (labelled while mapping) or "placed" (set on the map by a client).
+     */
+    source?: "driven" | "exploration" | "placed" | (string & {});
+    /** True once the robot has reached this waypoint on the saved map. */
+    verified?: boolean;
+}
+/** The outcome of getNavigationMap(). */
+export interface NavigationMapResult {
+    ok: boolean;
+    map?: NavigationMap;
+    error?: string;
+    /** Set when the robot's reply never arrived (see NavigationStatus.unreachable). */
+    unreachable?: boolean;
+}
+/** The robot's pose on its saved map (a `map_pose` frame; enable with poseHz). */
+export interface MapPose extends MapPoint {
+    /** The ROBOT's clock. Compare `receivedAtMs` with Date.now() to judge staleness. */
+    stamp: RosStamp;
+    /**
+     * When this client received the pose (Date.now()). The robot goes silent when it is
+     * not localized, so a pose a few seconds old is stale: grey it out.
+     */
+    receivedAtMs: number;
+    /** The map this pose is on. Draw it only on the map with the same fingerprint. */
+    mapSha256: string;
 }
 /** Self-contained named-navigation reply or lifecycle snapshot. */
 export interface NavigationStatus {
@@ -179,6 +230,25 @@ export interface NavigationStatus {
     replaced?: boolean;
     deleted?: boolean;
     waypoints?: WaypointSummary[];
+    /**
+     * The waypoint as the robot stored it, on the reply to rememberWaypointAt(),
+     * moveWaypoint() and renameWaypoint(). Its pose can differ slightly from the one
+     * requested when the robot moved it clear of an obstacle: see `adjusted`.
+     */
+    waypoint?: WaypointSummary;
+    /**
+     * True when the robot ACCEPTED a pose (`ok` is true) but moved it a short distance to
+     * keep clear of obstacles. `note` says how far ("moved 0.08 m to keep clear of
+     * obstacles"), and `waypoint` or `goalPose` carries the pose it used. `error` is not
+     * set: on these replies it means a failure and nothing else.
+     */
+    adjusted?: boolean;
+    note?: string;
+    /**
+     * Where the current or last trip is headed on the saved map, after the robot
+     * placed it. For a trip to a point `name` is absent.
+     */
+    goalPose?: MapPoint;
     /**
      * Set ONLY on a status this client synthesized because the robot's reply never
      * arrived (reply timeout, closed control channel, or session teardown). The
@@ -204,6 +274,11 @@ export interface SensorStreamConfig {
     imuHz?: number;
     /** Maximum ranges per LiDAR frame; the robot uniformly samples if needed. */
     lidarMaxPoints?: number;
+    /**
+     * Maximum map-pose frames/s (0..5); zero disables them. Needs the `navigation_map`
+     * capability. Frames arrive only while the robot is localized on its saved map.
+     */
+    poseHz?: number;
 }
 export interface SensorStreamStatus {
     ok: boolean;
@@ -213,6 +288,13 @@ export interface SensorStreamStatus {
     lidarMaxPoints: number;
     lidarAvailable: boolean;
     imuAvailable: boolean;
+    /** Present on robots that advertise `navigation_map`. */
+    poseHz?: number;
+    /**
+     * True when a pose arrived from the robot's navigation in the last two seconds.
+     * Always false while poseHz is 0.
+     */
+    poseAvailable?: boolean;
     error?: string;
     /**
      * Set ONLY on a status this client synthesized because the robot's reply never
@@ -274,6 +356,7 @@ export interface RemoteTeleopOptions {
     onCameraLayout?: (layout: CameraLayout) => void;
     onControlSent?: (frame: Record<string, unknown>, tWallMs: number) => void;
     onDaemonStatus?: (s: DaemonStatus) => void;
+    onAlert?: (a: RobotAlert) => void;
     onReady?: (info: RobotInfo) => void;
     onRecord?: (s: RecordState) => void;
     onPolicyStream?: (s: PolicyStreamStatus) => void;
@@ -284,6 +367,11 @@ export interface RemoteTeleopOptions {
     onLidarScan?: (scan: LidarScan) => void;
     /** Rate-limited `/imu/data` samples; enabled with configureSensorStreams(). */
     onImu?: (sample: ImuSample) => void;
+    /**
+     * The robot's pose on its saved map; enabled with configureSensorStreams({poseHz}).
+     * Silence means the robot is not localized on that map right now.
+     */
+    onMapPose?: (pose: MapPose) => void;
 }
 export declare const TASK_KEYS: Record<string, [string, number]>;
 export declare const JOINT_KEYS: Record<string, [string, number]>;
@@ -324,6 +412,10 @@ export declare class RemoteTeleop {
     private remoteSet;
     private pendingIce;
     private connected;
+    private everConnected;
+    private awaitingOffer;
+    private sessionToken;
+    private heldOff;
     private retryTimer;
     private latencyProbe;
     private videoLoop;
@@ -352,12 +444,18 @@ export declare class RemoteTeleop {
     private latestActionStatus;
     private cameraLayoutRaw;
     private daemonStat;
+    private recordRequests;
+    private recordStatusProbe;
     private recStat;
     private psStat;
     private psWaiters;
     private navigationStat;
     private navigationWaiters;
     private navigationGoalWaiters;
+    private navigationFinished;
+    private mapFetch;
+    private mapCache;
+    private mapPoseStat;
     private sensorStat;
     private lidarStat;
     private imuStat;
@@ -396,12 +494,80 @@ export declare class RemoteTeleop {
     rememberWaypoint(name: string, opts?: {
         timeoutMs?: number;
     }): Promise<NavigationStatus>;
+    /**
+     * `expectedSavedAtUnix`: the savedAtUnix you last saw for this waypoint. The robot
+     * then refuses the delete if someone changed the waypoint since.
+     */
     deleteWaypoint(name: string, opts?: {
         timeoutMs?: number;
+        expectedSavedAtUnix?: number;
     }): Promise<NavigationStatus>;
     navigateToWaypoint(name: string, opts?: {
         timeoutMs?: number;
     }): Promise<NavigationStatus>;
+    private static finitePose;
+    /** A heading wrapped into (-pi, pi], as the protocol bounds it. */
+    private static wrapYaw;
+    /** Save a waypoint at a pose on the map (not where the robot stands). */
+    rememberWaypointAt(name: string, pose: MapPoint, mapSha256: string, opts?: {
+        timeoutMs?: number;
+    }): Promise<NavigationStatus>;
+    /** Move a waypoint. It becomes "placed" and unverified until the robot reaches it. */
+    moveWaypoint(name: string, pose: MapPoint, mapSha256: string, opts?: {
+        timeoutMs?: number;
+        expectedSavedAtUnix?: number;
+    }): Promise<NavigationStatus>;
+    /** Rename a waypoint. Refused when another waypoint on the map has the new name. */
+    renameWaypoint(name: string, newName: string, mapSha256: string, opts?: {
+        timeoutMs?: number;
+        expectedSavedAtUnix?: number;
+    }): Promise<NavigationStatus>;
+    /**
+     * Drive to a point on the saved map. This MOVES THE ROBOT: it is the same trip as
+     * navigateToWaypoint() in every other respect (await it with awaitNavigation(goalId),
+     * stop it with cancelNavigation()). The reply's `state` is usually "starting" or
+     * "preparing", and a robot whose navigation was not running can stay in "preparing" for
+     * one to three minutes before it moves.
+     *
+     * Without `yaw` the robot ends facing the way it travelled, and the reply's
+     * `goalPose.yaw` is a placeholder until the goal is actually sent.
+     *
+     * Calling it again while your own trip is running replaces that trip: the old goal ends
+     * "canceled" with error "replaced by a new goal". The robot can also refuse the
+     * replacement ("try again in a moment") while the earlier trip is still starting or
+     * being canceled, and that reply describes the EARLIER trip: check `ok` before using
+     * its `goalId`.
+     */
+    navigateToPose(pose: {
+        x: number;
+        y: number;
+        yaw?: number;
+    }, mapSha256: string, opts?: {
+        timeoutMs?: number;
+    }): Promise<NavigationStatus>;
+    /**
+     * Fetch the robot's active saved map. It arrives in small chunks and is rebuilt here;
+     * never rejects once sent (a failure resolves `ok: false`). The last map fetched is
+     * cached: pass `mapSha256` (every NavigationStatus carries the active map's) to get it
+     * back without asking the robot when it is still that map. Calls made while a fetch is
+     * in flight share it.
+     *
+     * `timeoutMs` bounds the whole fetch (default 60 s). `idleTimeoutMs` is how long the
+     * link may stay silent, with no NEW chunk, before the map is asked for once more
+     * (default 5 s); an earlier request that then comes back to life still counts.
+     */
+    getNavigationMap(opts?: {
+        timeoutMs?: number;
+        idleTimeoutMs?: number;
+        mapSha256?: string;
+    }): Promise<NavigationMapResult>;
+    private requestMap;
+    private armMapIdle;
+    private finishMapFetch;
+    /** The last map getNavigationMap() rebuilt, if any. */
+    latestNavigationMap(): NavigationMap | null;
+    /** The last map pose received (see SensorStreamConfig.poseHz). */
+    latestMapPose(): MapPose | null;
     cancelNavigation(goalId?: string, opts?: {
         timeoutMs?: number;
     }): Promise<NavigationStatus>;
@@ -453,7 +619,22 @@ export declare class RemoteTeleop {
     setVideoQuality(quality: "low" | "normal" | number): void;
     record(action: "session_start" | "episode_start" | "episode_stop" | "episode_discard" | "session_end" | "session_discard" | "start" | "stop" | "discard" | "discard_last" | "status", task?: string, opts?: {
         stereo?: boolean;
+        collectionId?: string;
+        outcome?: "success" | "failure";
     }): void;
+    recordConfirmed(action: RecordAction, opts?: {
+        task?: string;
+        stereo?: boolean;
+        reviewRequired?: boolean;
+        episodeId?: string;
+        collectionId?: string;
+        outcome?: "success" | "failure";
+    }, timeoutMs?: number): Promise<RecordState>;
+    /** Fresh read-only capability discovery, including robots without request IDs.
+     * No retry or mutation is sent. Silence is a connection error, not evidence
+     * that review is unsupported. A valid legacy reply may omit reviewSupported.
+     */
+    recordStatus(timeoutMs?: number): Promise<RecordState>;
     pauseVideo(): void;
     resumeVideo(): void;
     /** Current encoder gate state, so a transient consumer (e.g. a policy rollout that
@@ -494,6 +675,7 @@ export declare class RemoteTeleop {
     private sendLink;
     private setupControl;
     private handleTelemetry;
+    private ingestAlert;
     private ingestPerception;
     private ingestActionStatus;
     private ingestAck;
@@ -503,6 +685,9 @@ export declare class RemoteTeleop {
     daemonStatus(): DaemonStatus | null;
     private ingestPolicyStream;
     private ingestNavigationStatus;
+    private parseWaypoint;
+    private ingestNavigationMap;
+    private ingestMapPose;
     private ingestSensorStreamStatus;
     private sensorStamp;
     private sensorNumbers;

@@ -12,6 +12,7 @@
 //
 // Environment: pure TS — no DOM, no WebRTC, no timers. Safe to import and unit-test in Node.
 // The browser shell around it is mock/robot.ts.
+import { SIM_MAP_HEIGHT, SIM_MAP_ORIGIN, SIM_MAP_PNG_BASE64, SIM_MAP_PNG_BYTES, SIM_MAP_RESOLUTION, SIM_MAP_WIDTH, simMapCell, } from "./sim-map";
 // The SO101-shaped default: 2 arms x 6 joints, diff base, two lifts, four cameras — mirrors
 // the nori-protocol ack golden fixture, extended to the full camera rig.
 const ARM_JOINTS = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper"];
@@ -59,14 +60,31 @@ export class MockDaemonSim {
         this.lastTickMs = null;
         this.moved = new Set(); // joints that moved last tick (drives fake currents)
         this.navWaypoints = new Map();
+        // A trip's phases, as on the robot: `preparing` (getting ready; replaceable), `starting`
+        // (the goal is on its way to Nav2; NOT replaceable, "try again in a moment"), then
+        // `navigating` (replaceable).
         this.navActive = null;
+        // How the last trip ended; what `status` reports while idle, as the robot does.
+        this.navLast = null;
+        /**
+         * False: the robot is not localized on its saved map (navigation is not running, or it
+         * is mapping), so no map_pose frames are sent. Set it to rehearse a stale pose.
+         */
+        this.localized = true;
+        this.sensorPoseSent = false;
+        this.navGoalPose = null;
+        // Where the simulated robot stands on its saved map (sim-map.ts).
+        this.navPose = { x: 0, y: 0, yaw: 0 };
         this.navCache = new Map();
+        this.navMapsSent = new Set();
         this.navMapSha = "a".repeat(64);
         this.sensorLidarHz = 0;
         this.sensorImuHz = 0;
         this.sensorLidarMaxPoints = 360;
+        this.sensorPoseHz = 0;
         this.sensorLastLidarMs = null;
         this.sensorLastImuMs = null;
+        this.sensorLastPoseMs = null;
         this.sensorCache = new Map();
         // W2.11 on-robot recorder emulation: the bridge relays {type:"record"} to the
         // always-on recorder and answers with a record_status (recorder.py _status shape).
@@ -82,14 +100,28 @@ export class MockDaemonSim {
         // record_status while the session is open, cleared when it closes. A real
         // robot enforces one matched frame rate on the front + overhead cameras.
         this.recStereo = false;
+        this.recReviewRequired = false;
+        this.recPending = new Map();
+        this.recDecisions = new Map();
+        this.recReplies = new Map();
+        this.recTask = "";
+        this.recCollection = "";
+        this.recMetadata = new Map();
+        /** Metadata-only mock results; no backend uploads or training data are created. */
+        this.keptRecordings = [];
+        this.recordingPrefix = opts?.recordingPrefix ?? "mock-session";
+        this.recordingEpochMs = opts?.recordingEpochMs ?? 0;
         this.descriptor = opts?.descriptor ?? defaultDescriptor();
         this.watchdog = opts?.watchdog ?? { t_warn_ms: 300, t_stop_ms: 1000 };
         this.protocolVersion = opts?.protocolVersion ?? 1;
         this.rng = (opts?.seed ?? 42) >>> 0 || 42;
         this.jogRate = opts?.jogUnitsPerS ?? 60;
         this.actionRate = opts?.actionUnitsPerS ?? 120;
+        this.navPrepareMs = Math.max(0, (opts?.navigationPrepareS ?? 0) * 1000);
+        this.navHasMap = opts?.hasMap ?? true;
         this.capabilities = opts?.capabilities ?? [
             "task_jog", "pose_targets", "record", "named_navigation", "sensor_streams",
+            "navigation_map", "navigation_goal_pose",
         ];
         const joints = this.descriptor.joints ?? [];
         this.idleCurrentMotor = joints.length ? joints[joints.length - 1].replace(/\.pos$/, "") : null;
@@ -143,7 +175,7 @@ export class MockDaemonSim {
         if (t === "command")
             return this.handleCommand(frame);
         if (t === "record")
-            return this.handleRecord(frame);
+            return this.handleRecord(frame, nowMs);
         if (t === "navigation")
             return this.handleNavigation(frame, nowMs);
         if (t === "sensor_stream")
@@ -167,6 +199,90 @@ export class MockDaemonSim {
             cache.delete(oldest.value);
         }
     }
+    static mapCellAt(x, y) {
+        return {
+            column: Math.floor((x - SIM_MAP_ORIGIN.x) / SIM_MAP_RESOLUTION),
+            row: SIM_MAP_HEIGHT - 1 - Math.floor((y - SIM_MAP_ORIGIN.y) / SIM_MAP_RESOLUTION),
+        };
+    }
+    // Metres from a cell's centre to the nearest occupied cell's edge (as the robot's
+    // place_label measures it), capped at the clearance asked for.
+    static mapClearance(column, row) {
+        const reach = Math.ceil(MockDaemonSim.PLACE_CLEARANCE_M / SIM_MAP_RESOLUTION) + 1;
+        let nearest = Infinity;
+        for (let dr = -reach; dr <= reach; dr += 1) {
+            for (let dc = -reach; dc <= reach; dc += 1) {
+                if (simMapCell(column + dc, row + dr) !== 0)
+                    continue;
+                nearest = Math.min(nearest, Math.max(0, Math.hypot(dc, dr) - 0.5) * SIM_MAP_RESOLUTION);
+            }
+        }
+        return nearest;
+    }
+    // The robot's placement rule: keep a pose on a free cell with 0.30 m clearance, else
+    // move it to the nearest such cell within 0.30 m, else refuse.
+    placePose(x, y) {
+        const home = MockDaemonSim.mapCellAt(x, y);
+        if (home.column < 0 || home.row < 0 ||
+            home.column >= SIM_MAP_WIDTH || home.row >= SIM_MAP_HEIGHT) {
+            return { error: "that point is outside the map" };
+        }
+        const fits = (column, row) => simMapCell(column, row) === 255 &&
+            MockDaemonSim.mapClearance(column, row) >= MockDaemonSim.PLACE_CLEARANCE_M;
+        if (fits(home.column, home.row))
+            return { x, y };
+        const cells = Math.ceil(MockDaemonSim.PLACE_SNAP_M / SIM_MAP_RESOLUTION);
+        let best = null;
+        for (let dr = -cells; dr <= cells; dr += 1) {
+            for (let dc = -cells; dc <= cells; dc += 1) {
+                const column = home.column + dc, row = home.row + dr;
+                if (!fits(column, row))
+                    continue;
+                const cx = SIM_MAP_ORIGIN.x + (column + 0.5) * SIM_MAP_RESOLUTION;
+                const cy = SIM_MAP_ORIGIN.y + (SIM_MAP_HEIGHT - 1 - row + 0.5) * SIM_MAP_RESOLUTION;
+                const moved = Math.hypot(cx - x, cy - y);
+                if (moved <= MockDaemonSim.PLACE_SNAP_M && (!best || moved < best.moved)) {
+                    best = { x: cx, y: cy, moved };
+                }
+            }
+        }
+        if (!best) {
+            return { error: "that point is too close to an obstacle or outside the mapped " +
+                    "area; pick a spot in open space" };
+        }
+        return { x: best.x, y: best.y,
+            note: `adjusted: moved ${best.moved.toFixed(2)} m to keep clear of obstacles` };
+    }
+    waypointFrame(waypoint) {
+        return {
+            name: waypoint.name, saved_at_unix: waypoint.savedAt,
+            x: waypoint.x, y: waypoint.y, yaw: waypoint.yaw,
+            source: waypoint.source, verified: waypoint.verified,
+        };
+    }
+    mapFrames(requestId) {
+        const frames = [];
+        const total = Math.ceil(SIM_MAP_PNG_BASE64.length / MockDaemonSim.MAP_CHUNK);
+        for (let i = 0; i < total; i += 1) {
+            const frame = {
+                type: "navigation_map", request_id: requestId, map_sha256: this.navMapSha,
+                i, n: total,
+                data: SIM_MAP_PNG_BASE64.slice(i * MockDaemonSim.MAP_CHUNK, (i + 1) * MockDaemonSim.MAP_CHUNK),
+            };
+            if (i === 0) {
+                Object.assign(frame, {
+                    format: "png", bytes: SIM_MAP_PNG_BYTES, width: SIM_MAP_WIDTH,
+                    height: SIM_MAP_HEIGHT, resolution: SIM_MAP_RESOLUTION,
+                    origin: { ...SIM_MAP_ORIGIN },
+                });
+            }
+            frames.push(frame);
+        }
+        return frames;
+    }
+    static wrapYaw(yaw) {
+        return Math.atan2(Math.sin(yaw), Math.cos(yaw));
+    }
     handleNavigation(frame, nowMs) {
         if (!this.capabilities.includes("named_navigation"))
             return [];
@@ -176,76 +292,252 @@ export class MockDaemonSim {
         const cached = this.navCache.get(requestId);
         if (cached)
             return [{ ...cached }];
-        const base = () => ({
-            type: "navigation_status",
-            request_id: requestId,
-            ok: true,
-            state: this.navActive ? "navigating" : "idle",
-            active: this.navActive !== null,
-            ...(this.navActive
-                ? { goal_id: this.navActive.goalId, name: this.navActive.name }
-                : {}),
-            map_sha256: this.navMapSha,
-        });
+        if (this.navMapsSent.has(requestId))
+            return []; // a map is answered once per id
+        // The trip as it stands. `withError`: only a `status` request reports the last
+        // trip's error; list and edit replies never inherit it.
+        const base = (withError = false) => {
+            const active = this.navActive;
+            const last = this.navLast;
+            return {
+                type: "navigation_status",
+                request_id: requestId,
+                ok: true,
+                state: active ? active.phase : last ? last.state : "idle",
+                active: active !== null,
+                ...(active ? { goal_id: active.goalId, ...(active.name ? { name: active.name } : {}) }
+                    : last ? { goal_id: last.goalId, ...(last.name ? { name: last.name } : {}),
+                        ...(withError && last.error ? { error: last.error } : {}) }
+                        : {}),
+                ...(this.navGoalPose ? { goal_pose: { ...this.navGoalPose } } : {}),
+                map_sha256: this.navMapSha,
+            };
+        };
+        const refuse = (error, more = {}) => ({ ...base(), ok: false, error, ...more });
         const action = frame.action;
+        const mapVerb = action === "get_map" || action === "remember_waypoint_at" ||
+            action === "move_waypoint" || action === "rename_waypoint";
+        const key = (name) => name.toLocaleLowerCase();
+        const name = String(frame.name ?? "").trim().replace(/\s+/g, " ");
+        const expected = typeof frame.expected_saved_at_unix === "number"
+            ? frame.expected_saved_at_unix : undefined;
+        const sha = frame.map_sha256;
+        // The gateway refuses a fingerprint that is not 64 hex characters; the navigation
+        // manager refuses one that is not the active map.
+        const badMap = (what) => typeof sha !== "string" || !/^[0-9a-f]{64}$/.test(sha)
+            ? `navigation ${String(action)} requires the map_sha256 ${what}`
+            : sha !== this.navMapSha
+                ? "the robot's map has changed since this was placed; load the map again" : "";
+        const headingThere = () => this.navActive !== null &&
+            key(this.navActive.name) === key(name) && name !== "";
+        const noPlace = () => `no place named '${name}' exists on the active map`;
+        // A waypoint someone else changed since the client last saw it.
+        const changed = (waypoint) => expected !== undefined && waypoint.savedAt !== expected
+            ? `'${waypoint.name}' was changed by someone else; reload the places and try again`
+            : "";
+        let extra = [];
         let result = base();
-        if (action === "list_waypoints") {
-            result.waypoints = [...this.navWaypoints.values()]
-                .sort((a, b) => a.name.localeCompare(b.name))
-                .map((waypoint) => ({
-                name: waypoint.name,
-                saved_at_unix: waypoint.savedAt,
-            }));
+        // A start the robot cannot carry out. From idle the trip is RECORDED as failed under
+        // its goal id (and that is the reply); with a trip running, that trip is left alone
+        // and the reply describes it.
+        const failStart = (goalId, goalName, error) => {
+            if (this.navActive)
+                return refuse(error);
+            this.navLast = { state: "failed", goalId, name: goalName, error };
+            this.navGoalPose = null;
+            return { ...base(), ok: false, error };
+        };
+        const begin = (goalId, goalName, goal, faceTravel, note) => {
+            const old = this.navActive;
+            if (old && old.phase === "starting") {
+                // Its goal is on its way to Nav2: the robot will not replace it yet.
+                result = refuse("the previous trip is just starting; try again in a moment");
+                return;
+            }
+            if (old) {
+                // The single client owns every trip here, so a new start replaces a running one,
+                // as the robot does for the trip's owner: the old goal ends "canceled".
+                extra = [{
+                        type: "navigation_status", ok: true, state: "canceled", active: false,
+                        goal_id: old.goalId, ...(old.name ? { name: old.name } : {}),
+                        map_sha256: this.navMapSha, error: "replaced by a new goal",
+                    }];
+            }
+            // A trip that replaces one already getting ready inherits the wait.
+            const preparing = old?.phase === "preparing" ? old.readyAtMs
+                : this.navPrepareMs > 0 ? nowMs + this.navPrepareMs : 0;
+            this.navActive = {
+                goalId, name: goalName, startedMs: nowMs, faceTravel,
+                phase: preparing ? "preparing" : "starting", readyAtMs: preparing,
+                from: { ...this.navPose }, goal,
+            };
+            this.navLast = null;
+            // Without a heading the robot works one out only when the goal is sent: until
+            // then the reported yaw is a placeholder.
+            this.navGoalPose = { ...goal, ...(faceTravel ? { yaw: 0 } : {}) };
+            result = { ...base(), ...(note ? { error: note } : {}) };
+        };
+        if ((mapVerb && !this.capabilities.includes("navigation_map")) ||
+            (action === "start_pose" && !this.capabilities.includes("navigation_goal_pose"))) {
+            result = refuse(`unknown navigation action ${String(action)}`);
         }
-        else if (action === "remember_waypoint") {
-            const name = String(frame.name ?? "").trim();
-            if (!name || this.navActive) {
-                result = { ...base(), ok: false,
-                    error: !name ? "waypoint name must not be empty" : "navigation is active" };
+        else if (action === "get_map") {
+            if (!this.navHasMap) {
+                result = refuse("could not read active map");
             }
             else {
-                const key = name.toLocaleLowerCase();
-                const replaced = this.navWaypoints.has(key);
-                this.navWaypoints.set(key, { name, savedAt: nowMs / 1000 });
+                this.navMapsSent.add(requestId);
+                return this.mapFrames(requestId);
+            }
+        }
+        else if (action === "list_waypoints") {
+            result.waypoints = [...this.navWaypoints.values()]
+                .sort((a, b) => a.name.localeCompare(b.name))
+                .map((waypoint) => this.waypointFrame(waypoint));
+        }
+        else if (action === "remember_waypoint") {
+            if (!name || this.navActive) {
+                result = refuse(!name ? "waypoint name must not be empty"
+                    : "cannot remember a waypoint while navigation is active");
+            }
+            else {
+                const replaced = this.navWaypoints.has(key(name));
+                this.navWaypoints.set(key(name), { name, savedAt: nowMs / 1000,
+                    ...this.navPose, source: "driven", verified: true });
                 result = { ...base(), name, replaced };
             }
         }
-        else if (action === "delete_waypoint") {
-            const name = String(frame.name ?? "").trim();
-            const deleted = !this.navActive && this.navWaypoints.delete(name.toLocaleLowerCase());
-            result = { ...base(), ok: deleted, name, deleted,
-                ...(!deleted ? { error: this.navActive ? "navigation is active" : "waypoint not found" } : {}) };
-        }
-        else if (action === "start") {
-            const name = String(frame.name ?? "").trim();
-            const goalId = String(frame.goal_id ?? "");
-            const waypoint = this.navWaypoints.get(name.toLocaleLowerCase());
-            if (!waypoint || this.navActive || !goalId) {
-                result = { ...base(), ok: false,
-                    error: !waypoint ? "waypoint not found" : this.navActive ? "navigation is active" : "goal_id missing" };
+        else if (action === "remember_waypoint_at" || action === "move_waypoint") {
+            const existing = this.navWaypoints.get(key(name));
+            const posed = typeof frame.x === "number" && typeof frame.y === "number";
+            const problem = typeof frame.name !== "string" ? `navigation ${action} requires a name`
+                : !posed ? `navigation ${action} requires numeric x and y`
+                    : typeof frame.yaw !== "number" ? `navigation ${action} requires a numeric yaw`
+                        : badMap("the pose was placed on") ? badMap("the pose was placed on")
+                            : !name ? "waypoint name must not be empty"
+                                : headingThere() ? "the robot is on its way to that place; wait or cancel"
+                                    : action === "move_waypoint" && !existing ? noPlace()
+                                        : action === "move_waypoint" && existing && changed(existing) ? changed(existing)
+                                            : "";
+            const placed = !problem
+                ? this.placePose(frame.x, frame.y) : null;
+            if (problem || !placed || "error" in placed) {
+                result = refuse(problem || (placed && "error" in placed ? placed.error : ""), { name });
             }
             else {
-                this.navActive = { goalId, name: waypoint.name, startedMs: nowMs };
-                result = { ...base(), state: "navigating", active: true,
-                    goal_id: goalId, name: waypoint.name };
+                const waypoint = {
+                    name: action === "move_waypoint" ? existing.name : name,
+                    savedAt: nowMs / 1000, x: placed.x, y: placed.y,
+                    yaw: MockDaemonSim.wrapYaw(frame.yaw),
+                    source: "placed", verified: false,
+                };
+                this.navWaypoints.set(key(name), waypoint);
+                result = { ...base(), name: waypoint.name, waypoint: this.waypointFrame(waypoint),
+                    ...(action === "remember_waypoint_at" ? { replaced: existing !== undefined } : {}),
+                    ...(placed.note ? { error: placed.note } : {}) };
+            }
+        }
+        else if (action === "rename_waypoint") {
+            const existing = this.navWaypoints.get(key(name));
+            const newName = typeof frame.new_name === "string"
+                ? frame.new_name.trim().replace(/\s+/g, " ") : "";
+            const clash = key(newName) !== key(name) ? this.navWaypoints.get(key(newName)) : undefined;
+            const problem = typeof frame.name !== "string" ? "navigation rename_waypoint requires a name"
+                : badMap("it was made on") ? badMap("it was made on")
+                    : !newName ? "navigation rename_waypoint requires a new_name"
+                        : headingThere() ? "the robot is on its way to that place; wait or cancel"
+                            : !existing ? noPlace()
+                                : changed(existing) ? changed(existing)
+                                    : clash ? `a place named '${clash.name}' already exists on this map` : "";
+            if (problem || !existing) {
+                result = refuse(problem, { name });
+            }
+            else {
+                const renamed = { ...existing, name: newName, savedAt: nowMs / 1000 };
+                this.navWaypoints.delete(key(name));
+                this.navWaypoints.set(key(newName), renamed);
+                // `name` is the waypoint as it is now called.
+                result = { ...base(), name: newName, waypoint: this.waypointFrame(renamed) };
+            }
+        }
+        else if (action === "delete_waypoint") {
+            const existing = this.navWaypoints.get(key(name));
+            const problem = this.navActive ? "cannot delete a waypoint while navigation is active"
+                : !existing ? noPlace()
+                    : expected !== undefined && existing.savedAt !== expected
+                        ? "waypoint changed after deletion was prepared; prepare it again" : "";
+            const deleted = !problem && this.navWaypoints.delete(key(name));
+            result = { ...base(), ok: deleted, name, deleted,
+                ...(!deleted ? { error: problem } : {}) };
+        }
+        else if ((action === "start" || action === "start_pose") && this.safety === "latched") {
+            // The robot refuses the goal outright while the software E-stop is latched.
+            result = refuse("software E-stop is active", { state: "unavailable" });
+        }
+        else if (action === "start") {
+            const goalId = String(frame.goal_id ?? "");
+            const waypoint = this.navWaypoints.get(key(name));
+            if (!MockDaemonSim.isUuid(goalId)) {
+                result = refuse("navigation start requires a UUID goal_id");
+            }
+            else if (!waypoint) {
+                result = failStart(goalId, name, noPlace());
+            }
+            else {
+                begin(goalId, waypoint.name, { x: waypoint.x, y: waypoint.y, yaw: waypoint.yaw }, false);
+            }
+        }
+        else if (action === "start_pose") {
+            const goalId = String(frame.goal_id ?? "");
+            const posed = typeof frame.x === "number" && typeof frame.y === "number";
+            const malformed = !MockDaemonSim.isUuid(goalId)
+                ? "navigation start_pose requires a UUID goal_id"
+                : !posed ? "navigation start_pose requires numeric x and y"
+                    : "yaw" in frame && typeof frame.yaw !== "number"
+                        ? "navigation start_pose requires a numeric yaw"
+                        : typeof sha !== "string" || !/^[0-9a-f]{64}$/.test(sha)
+                            ? badMap("the pose was placed on") : "";
+            if (malformed) {
+                result = refuse(malformed); // the gateway's answer: no trip recorded
+            }
+            else if (badMap("")) {
+                result = failStart(goalId, "", badMap(""));
+            }
+            else {
+                const placed = this.placePose(frame.x, frame.y);
+                if ("error" in placed) {
+                    result = failStart(goalId, "", placed.error);
+                }
+                else {
+                    const faceTravel = typeof frame.yaw !== "number";
+                    begin(goalId, "", { x: placed.x, y: placed.y,
+                        yaw: faceTravel ? 0 : MockDaemonSim.wrapYaw(frame.yaw) }, faceTravel, placed.note);
+                }
             }
         }
         else if (action === "cancel") {
             const requestedGoal = String(frame.goal_id ?? "");
             if (this.navActive && (!requestedGoal || requestedGoal === this.navActive.goalId)) {
-                result = { ...base(), state: "canceled", active: false,
-                    goal_id: this.navActive.goalId, name: this.navActive.name };
+                this.navLast = { state: "canceled", goalId: this.navActive.goalId,
+                    name: this.navActive.name };
                 this.navActive = null;
+                result = base();
+            }
+            else if (!this.navActive) {
+                result = base(true); // nothing to cancel: ok, as on the robot
             }
             else {
-                result = { ...base(), ok: false, error: "navigation goal_id does not match" };
+                result = refuse("navigation goal_id does not match");
             }
         }
-        else if (action !== "status") {
-            result = { ...base(), ok: false, error: `unknown navigation action ${String(action)}` };
+        else if (action === "status") {
+            result = base(true);
+        }
+        else {
+            result = refuse(`unknown navigation action ${String(action)}`);
         }
         this.rememberReply(this.navCache, requestId, result);
-        return [{ ...result }];
+        return [...extra, { ...result }];
     }
     sensorStatus(requestId, ok = true, error) {
         return {
@@ -257,6 +549,12 @@ export class MockDaemonSim {
             lidar_max_points: this.sensorLidarMaxPoints,
             lidar_available: true,
             imu_available: true,
+            // True only once a pose has actually gone out: the reply that turns the stream on
+            // always says false, as on the robot.
+            ...(this.capabilities.includes("navigation_map")
+                ? { pose_hz: this.sensorPoseHz,
+                    pose_available: this.sensorPoseHz > 0 && this.sensorPoseSent && this.localized }
+                : {}),
             ...(error ? { error } : {}),
         };
     }
@@ -277,6 +575,11 @@ export class MockDaemonSim {
                 this.sensorImuHz = frame.imu_hz;
             if (typeof frame.lidar_max_points === "number")
                 this.sensorLidarMaxPoints = frame.lidar_max_points;
+            if (typeof frame.pose_hz === "number" && this.capabilities.includes("navigation_map")) {
+                if (this.sensorPoseHz === 0 || frame.pose_hz === 0)
+                    this.sensorPoseSent = false;
+                this.sensorPoseHz = frame.pose_hz;
+            }
             result = this.sensorStatus(requestId);
         }
         else if (frame.action === "status") {
@@ -324,12 +627,27 @@ export class MockDaemonSim {
             linear_acceleration_covariance: Array.from({ length: 9 }, () => 0.04),
         };
     }
-    handleRecord(frame) {
+    handleRecord(frame, nowMs) {
+        const id = typeof frame.request_id === "string" ? frame.request_id : "";
+        if (id && this.recReplies.has(id))
+            return this.recReplies.get(id);
+        const replies = this.handleRecordInner(frame, nowMs).map((reply) => id ? { ...reply, request_id: id } : reply);
+        if (id) {
+            this.recReplies.set(id, replies);
+            if (this.recReplies.size > 128)
+                this.recReplies.delete(this.recReplies.keys().next().value);
+        }
+        return replies;
+    }
+    handleRecordInner(frame, nowMs) {
         const status = (ok, error) => {
             const s = {
                 type: "record_status", ok, recording: this.recEpisode !== null,
                 session_open: this.recSessionOpen, episode: this.recEpisode ?? undefined,
-                episodes_kept: this.recKept, free_gb: 42.0,
+                episodes_kept: this.recKept, free_gb: 42.0, review_supported: true,
+                episode_id: this.recEpisode ?? undefined,
+                active_review_episode_id: this.recReviewRequired ? this.recEpisode ?? "" : "",
+                pending_reviews: [...this.recPending].map(([episode_id, item]) => ({ episode_id, task: item.task })),
             };
             if (this.recStereo)
                 s.stereo = true;
@@ -338,11 +656,36 @@ export class MockDaemonSim {
             return s;
         };
         const a = frame.action;
+        if (a === "review_status") {
+            if (this.recPending.size || this.recEpisode)
+                this.recSessionOpen = true;
+            return [status(true)];
+        }
+        if (a === "episode_keep" || a === "episode_reject") {
+            const id = String(frame.episode_id ?? "");
+            const decision = a === "episode_keep" ? "keep" : "reject";
+            const prior = this.recDecisions.get(id);
+            if (prior)
+                return [status(prior === decision, prior === decision ? undefined : "episode already has a different review decision")];
+            if (!this.recPending.has(id))
+                return [status(false, "episode is not awaiting review")];
+            this.recPending.delete(id);
+            this.recDecisions.set(id, decision);
+            if (decision === "keep") {
+                this.recKept += 1;
+                const metadata = this.recMetadata.get(id);
+                if (metadata)
+                    this.keptRecordings.push({ ...metadata });
+            }
+            this.recMetadata.delete(id);
+            return [{ ...status(true), episode_id: id }];
+        }
         // --- session/episode protocol ---
         if (a === "session_start" || a === "start") {
             if (this.recSessionOpen)
                 return [status(false, "session already open")];
             this.recSessionOpen = true;
+            this.recCollection = "";
             this.recKept = 0;
             this.recStereo = frame.stereo === true;
             if (a === "start") {
@@ -352,6 +695,14 @@ export class MockDaemonSim {
             return [status(true)];
         }
         if (a === "episode_start") {
+            const tags = Array.isArray(frame.tags) ? frame.tags.filter((tag) => typeof tag === "string" && tag.startsWith("nori:collection:")) : [];
+            if (tags.length > 1)
+                return [status(false, "only one recording collection tag is allowed")];
+            const collection = tags[0]?.slice("nori:collection:".length) ?? "";
+            if (tags.length && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(collection))
+                return [status(false, "recording collection tag must contain a UUID")];
+            if (collection && this.recCollection && collection !== this.recCollection)
+                return [status(false, "episode collection does not match the open session")];
             // Resilience: auto-open a session if session_start was dropped (matches
             // recorder.py _episode_start).
             if (!this.recSessionOpen) {
@@ -363,20 +714,44 @@ export class MockDaemonSim {
                 return [status(false, "already recording an episode")];
             this.recSeq += 1;
             this.recEpisode = this.epId();
+            this.recCollection = collection || this.recCollection;
+            this.recReviewRequired = frame.review_required === true;
+            this.recTask = String(frame.task ?? "");
+            this.recMetadata.set(this.recEpisode, { episode_id: this.recEpisode, collection_id: this.recCollection,
+                task: this.recTask, outcome: "success", recorded_at: new Date(this.recordingEpochMs + nowMs).toISOString() });
             return [status(true)];
         }
         if (a === "episode_stop") {
             if (this.recEpisode === null)
                 return [status(false, "not recording an episode")];
+            const outcome = String(frame.outcome ?? "success");
+            if (!["success", "failure", "aborted"].includes(outcome))
+                return [status(false, "unknown outcome")];
+            const id = this.recEpisode;
+            if (frame.episode_id && frame.episode_id !== id)
+                return [status(false, "episode does not match active recording")];
+            const metadata = this.recMetadata.get(id);
+            if (metadata)
+                metadata.outcome = outcome;
+            if (this.recReviewRequired)
+                this.recPending.set(id, { task: this.recTask });
+            else {
+                this.recKept += 1;
+                if (metadata)
+                    this.keptRecordings.push({ ...metadata });
+                this.recMetadata.delete(id);
+            }
             this.recEpisode = null;
-            this.recKept += 1;
-            return [status(true)];
+            this.recReviewRequired = false;
+            return [{ ...status(true), episode_id: id }];
         }
         if (a === "episode_discard") {
             if (!this.recSessionOpen)
                 return [status(false, "no session open")];
-            if (this.recEpisode !== null)
-                this.recEpisode = null; // drop in-progress
+            if (this.recEpisode !== null) {
+                this.recMetadata.delete(this.recEpisode);
+                this.recEpisode = null;
+            }
             else if (this.recKept > 0)
                 this.recKept -= 1; // drop just-stopped
             else
@@ -391,6 +766,7 @@ export class MockDaemonSim {
                 this.recKept += 1;
             }
             this.recSessionOpen = false;
+            this.recCollection = "";
             this.recEpisode = null;
             const closing = status(true);
             this.recStereo = false;
@@ -400,6 +776,7 @@ export class MockDaemonSim {
             if (!this.recSessionOpen)
                 return [status(false, "nothing to discard")];
             this.recSessionOpen = false;
+            this.recCollection = "";
             this.recEpisode = null;
             this.recKept = 0;
             const closing = status(true);
@@ -411,7 +788,7 @@ export class MockDaemonSim {
         return [status(false, `unknown action ${String(a)}`)];
     }
     epId() {
-        return `mock-session/episode-${String(this.recSeq).padStart(4, "0")}`;
+        return `${this.recordingPrefix}/episode-${String(this.recSeq).padStart(4, "0")}`;
     }
     handleControl(frame, nowMs) {
         this.lastControlMs = nowMs;
@@ -566,26 +943,78 @@ export class MockDaemonSim {
             this.sensorLastImuMs = nowMs;
             out.push(this.imuFrame(nowMs));
         }
+        if (this.navActive && this.safety === "latched") {
+            // Latching mid-trip cancels it, as the navigation manager does on the E-stop.
+            const active = this.navActive;
+            this.navLast = { state: "canceled", goalId: active.goalId, name: active.name,
+                error: "software E-stop activated" };
+            this.navActive = null;
+            out.push({
+                type: "navigation_status", ok: true, state: "canceled", active: false,
+                goal_id: active.goalId, ...(active.name ? { name: active.name } : {}),
+                map_sha256: this.navMapSha, error: "software E-stop activated",
+            });
+        }
         if (this.navActive) {
-            const elapsed = Math.max(0, nowMs - this.navActive.startedMs);
-            const remaining = Math.max(0, 1.5 - elapsed / 1000);
-            if (remaining === 0) {
-                out.push({
-                    type: "navigation_status", ok: true, state: "succeeded", active: false,
-                    goal_id: this.navActive.goalId, name: this.navActive.name,
-                    map_sha256: this.navMapSha, distance_remaining_m: 0,
-                    estimated_time_remaining_s: 0, number_of_recoveries: 0,
-                });
-                this.navActive = null;
+            const active = this.navActive;
+            const common = () => ({
+                type: "navigation_status", ok: true, goal_id: active.goalId,
+                ...(active.name ? { name: active.name } : {}),
+                goal_pose: { ...active.goal }, map_sha256: this.navMapSha,
+            });
+            if (active.phase === "preparing" && nowMs < active.readyAtMs) {
+                out.push({ ...common(), goal_pose: { ...this.navGoalPose },
+                    state: "preparing", active: true });
             }
             else {
-                out.push({
-                    type: "navigation_status", ok: true, state: "navigating", active: true,
-                    goal_id: this.navActive.goalId, name: this.navActive.name,
-                    map_sha256: this.navMapSha, distance_remaining_m: remaining * 0.4,
-                    estimated_time_remaining_s: remaining, number_of_recoveries: 0,
-                });
+                if (active.phase !== "navigating") {
+                    // The goal goes to Nav2 now: the trip is timed and headed from here.
+                    active.phase = "navigating";
+                    active.startedMs = nowMs;
+                    active.from = { ...this.navPose };
+                    if (active.faceTravel) {
+                        const dx = active.goal.x - active.from.x, dy = active.goal.y - active.from.y;
+                        active.goal.yaw = Math.hypot(dx, dy) > 0.05 ? Math.atan2(dy, dx) : active.from.yaw;
+                    }
+                    this.navGoalPose = { ...active.goal };
+                }
+                const elapsed = Math.max(0, nowMs - active.startedMs);
+                const remaining = Math.max(0, 1.5 - elapsed / 1000);
+                const progress = 1 - remaining / 1.5;
+                const span = Math.hypot(active.goal.x - active.from.x, active.goal.y - active.from.y);
+                if (remaining === 0) {
+                    this.navPose = { ...active.goal };
+                    const waypoint = active.name
+                        ? this.navWaypoints.get(active.name.toLocaleLowerCase()) : undefined;
+                    if (waypoint)
+                        waypoint.verified = true;
+                    this.navLast = { state: "succeeded", goalId: active.goalId, name: active.name };
+                    out.push({ ...common(), state: "succeeded", active: false,
+                        distance_remaining_m: 0, estimated_time_remaining_s: 0,
+                        number_of_recoveries: 0 });
+                    this.navActive = null;
+                }
+                else {
+                    this.navPose = {
+                        x: active.from.x + (active.goal.x - active.from.x) * progress,
+                        y: active.from.y + (active.goal.y - active.from.y) * progress,
+                        yaw: span > 0.01
+                            ? Math.atan2(active.goal.y - active.from.y, active.goal.x - active.from.x)
+                            : active.goal.yaw,
+                    };
+                    out.push({ ...common(), state: "navigating", active: true,
+                        distance_remaining_m: span * (1 - progress),
+                        estimated_time_remaining_s: remaining, number_of_recoveries: 0 });
+                }
             }
+        }
+        if (this.sensorPoseHz > 0 && this.localized &&
+            (this.sensorLastPoseMs === null ||
+                nowMs - this.sensorLastPoseMs >= 1000 / this.sensorPoseHz)) {
+            this.sensorLastPoseMs = nowMs;
+            this.sensorPoseSent = true;
+            out.push({ type: "map_pose", stamp: this.sensorStamp(nowMs),
+                map_sha256: this.navMapSha, ...this.navPose });
         }
         // Watchdog: arrival-keyed like the real one — armed by the first control frame, trips on
         // silence. On the TRANSITION to stop the gateway drops ALL intent and fails every open
@@ -755,4 +1184,10 @@ export class MockDaemonSim {
 // forever, hiding the real robot's behaviour when a retry lands after its reply was
 // evicted (a re-sent delete_waypoint then genuinely re-runs and answers "not found").
 MockDaemonSim.REQUEST_HISTORY = 256;
+// The gateway sends the map 640 base64 characters a frame. The sim's room is tiny, so
+// it uses a smaller slice to make a client rebuild it from several chunks, as a real
+// map always is.
+MockDaemonSim.MAP_CHUNK = 64;
+MockDaemonSim.PLACE_CLEARANCE_M = 0.3;
+MockDaemonSim.PLACE_SNAP_M = 0.3;
 //# sourceMappingURL=sim.js.map

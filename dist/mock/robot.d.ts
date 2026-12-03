@@ -5,6 +5,7 @@ export interface MockRobotOptions {
     token?: string;
     telemetryHz?: number;
     video?: boolean;
+    videoStream?: MediaStream;
     latencyMs?: number;
     log?: (msg: string) => void;
 }

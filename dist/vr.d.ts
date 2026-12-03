@@ -36,6 +36,7 @@ export interface VrMapResult {
 export interface VrTuning {
     sensitivity?: number;
     gripperOpenRate?: number;
+    wristGain?: number;
 }
 export declare function resolveTuning(t?: VrTuning): Required<VrTuning>;
 export declare class VrJogMapper {
@@ -63,6 +64,7 @@ export declare class VrJogMapper {
         q: ArmQ;
     } | null): void;
     private wristLimits;
+    private armLimits;
     private wristActionFor;
     wristDiag(side: "left" | "right"): {
         hand: WristAngles;
@@ -77,6 +79,13 @@ export declare class VrJogMapper {
     handProbe(): {
         left: [number, number, number];
         right: [number, number, number];
+    };
+    private trace;
+    drainTrace(): string[];
+    /** Which way each hand's next gripper squeeze moves the jaws (cartesian). */
+    nextGripperDirs(): {
+        left: "open" | "close";
+        right: "open" | "close";
     };
     engagedArms(): {
         left: boolean;

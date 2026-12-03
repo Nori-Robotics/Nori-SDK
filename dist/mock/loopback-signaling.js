@@ -43,8 +43,8 @@ export function createLoopbackSignaling(opts) {
         sendIce(payload) {
             deliver(() => robotCbs.ice?.(payload));
         },
-        sendBye() {
-            deliver(() => robotCbs.bye?.());
+        sendBye(session) {
+            deliver(() => robotCbs.bye?.(session));
         },
         async close() {
             closed = true;
