@@ -26,6 +26,10 @@ export declare class MockDaemonSim {
     readonly watchdog: WatchdogProfile;
     readonly protocolVersion: number;
     readonly capabilities: string[];
+    armed: boolean | null;
+    armRequested: boolean | null;
+    readonly soundsPlayed: string[];
+    soundDurationS: number;
     private st;
     private initial;
     private jog;
@@ -64,6 +68,8 @@ export declare class MockDaemonSim {
     private navGoalPose;
     private navPose;
     private navCache;
+    private soundCache;
+    private handlePlaySound;
     private navMapsSent;
     private readonly navMapSha;
     private sensorLidarHz;

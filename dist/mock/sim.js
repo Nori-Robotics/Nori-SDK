@@ -49,6 +49,14 @@ const TASK_DOF_TO_JOINT = {
 };
 export class MockDaemonSim {
     constructor(opts) {
+        // Arming (command arm / disarm): null until a client uses it, then reported on
+        // daemon_status like the A3 gateway.
+        this.armed = null;
+        this.armRequested = null;
+        // play_sound: every clip URL the double was asked to play, and how long each "plays"
+        // (it finishes at once: there is no speaker to wait on).
+        this.soundsPlayed = [];
+        this.soundDurationS = 1.0;
         this.st = {};
         this.initial = {};
         this.jog = null;
@@ -76,6 +84,7 @@ export class MockDaemonSim {
         // Where the simulated robot stands on its saved map (sim-map.ts).
         this.navPose = { x: 0, y: 0, yaw: 0 };
         this.navCache = new Map();
+        this.soundCache = new Map();
         this.navMapsSent = new Set();
         this.navMapSha = "a".repeat(64);
         this.sensorLidarHz = 0;
@@ -121,7 +130,7 @@ export class MockDaemonSim {
         this.navHasMap = opts?.hasMap ?? true;
         this.capabilities = opts?.capabilities ?? [
             "task_jog", "pose_targets", "record", "named_navigation", "sensor_streams",
-            "navigation_map", "navigation_goal_pose",
+            "navigation_map", "navigation_goal_pose", "play_sound",
         ];
         const joints = this.descriptor.joints ?? [];
         this.idleCurrentMotor = joints.length ? joints[joints.length - 1].replace(/\.pos$/, "") : null;
@@ -162,7 +171,12 @@ export class MockDaemonSim {
         return { type: "camera_layout", cols, rows: Math.ceil(tiles.length / cols), tiles: [...tiles] };
     }
     daemonStatusFrame(state = "online") {
-        return { type: "daemon_status", state };
+        const frame = { type: "daemon_status", state };
+        if (this.armRequested !== null)
+            frame.arm_requested = this.armRequested;
+        if (state === "online" && this.armed !== null)
+            frame.armed = this.armed;
+        return frame;
     }
     // ---- inbound --------------------------------------------------------------------------
     // Consume one client frame; returns frames to send back immediately (may be empty).
@@ -180,6 +194,8 @@ export class MockDaemonSim {
             return this.handleNavigation(frame, nowMs);
         if (t === "sensor_stream")
             return this.handleSensorStream(frame);
+        if (t === "play_sound")
+            return this.handlePlaySound(frame);
         // call / video / link / unknown: a real robot ignores unknown vocabulary too.
         return [];
     }
@@ -198,6 +214,33 @@ export class MockDaemonSim {
                 break;
             cache.delete(oldest.value);
         }
+    }
+    // Mirrors nori_gateway protocol.py _handle_play_sound: a non-UUID id is dropped, a retry
+    // replays the remembered reply, "unavailable" when the capability is off, a missing url
+    // is refused.
+    handlePlaySound(frame) {
+        const requestId = frame.request_id;
+        if (!MockDaemonSim.isUuid(requestId))
+            return [];
+        const cached = this.soundCache.get(requestId);
+        if (cached)
+            return [cached];
+        let reply;
+        if (!this.capabilities.includes("play_sound")) {
+            reply = { type: "sound_status", request_id: requestId, ok: false,
+                error: "sound playback is unavailable", duration_s: 0 };
+        }
+        else if (typeof frame.url !== "string" || !frame.url) {
+            reply = { type: "sound_status", request_id: requestId, ok: false,
+                error: "play_sound requires a url", duration_s: 0 };
+        }
+        else {
+            this.soundsPlayed.push(frame.url);
+            reply = { type: "sound_status", request_id: requestId, ok: true, error: "",
+                duration_s: this.soundDurationS };
+        }
+        this.rememberReply(this.soundCache, requestId, reply);
+        return [reply];
     }
     static mapCellAt(x, y) {
         return {
@@ -903,7 +946,13 @@ export class MockDaemonSim {
         // implied an emulation that doesn't exist.
         const name = typeof frame.name === "string"
             ? frame.name
-            : ["estop", "reset_latch"].find((k) => frame[k] === true) ?? "";
+            : ["estop", "reset_latch", "arm", "disarm"].find((k) => frame[k] === true) ?? "";
+        if (name === "arm" || name === "disarm") {
+            // The gateway answers with daemon_status: the truthful armed state, never the button's.
+            this.armRequested = name === "arm";
+            this.armed = name === "arm";
+            return [this.daemonStatusFrame("online")];
+        }
         if (name === "estop") {
             this.safety = "latched";
             this.latchReason = "estop";
@@ -1137,7 +1186,8 @@ export class MockDaemonSim {
             status: {
                 safety: this.safety,
                 latch_reason: this.latchReason,
-                link: "mock",
+                // The spec's enum is lan | wan; a double must not send what no robot can.
+                link: "lan",
                 watchdog: wd,
                 rtt_ms: 1.0,
             },

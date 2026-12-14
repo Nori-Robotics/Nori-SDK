@@ -16,6 +16,10 @@ export type WatchdogState = "ok" | "warn" | "stop" | (string & {});
 export declare const CURRENT_MA_PER_LSB = 6.5;
 export declare function currentMa(rawLsb: number): number;
 export declare const CURRENT_FULL_LSB = 600;
+export declare const NAVIGATION_NAME_MAX_CHARS = 100;
+export declare const RECORD_TAG_MAX_CHARS = 64;
+/** The `nori:collection:<id>` episode tag, refused when it exceeds the spec's tag length. */
+export declare function collectionTag(collectionId: string): string;
 export interface TelemetryView {
     loopHz: number;
     safety: SafetyState;
@@ -56,6 +60,7 @@ export interface DaemonStatus {
     reason?: string;
     detail?: string;
     armed?: boolean;
+    arm_requested?: boolean;
     activation?: string;
     estop?: string;
     estop_detail?: string;
@@ -68,6 +73,10 @@ export interface RobotAlert {
     severity: string;
     active: boolean;
     message: string;
+    latched?: boolean;
+    hottest_c?: number;
+    joint?: string;
+    ts_ns?: number;
 }
 export interface ConnectStatus {
     phase: ConnectPhase;
@@ -174,6 +183,9 @@ export interface RecordState {
     episode?: string;
     freeGb?: number;
     stereo?: boolean;
+    session?: string;
+    droppedFramesEst?: Record<string, number>;
+    queueDrops?: number;
     error?: string;
 }
 export type NavigationState = "idle" | "preparing" | "starting" | "navigating" | "canceling" | "succeeded" | "canceled" | "aborted" | "failed" | "unavailable" | (string & {});
@@ -212,6 +224,16 @@ export interface MapPose extends MapPoint {
     receivedAtMs: number;
     /** The map this pose is on. Draw it only on the map with the same fingerprint. */
     mapSha256: string;
+}
+/** Reply to playSound(): the robot's outcome for one clip. */
+export interface SoundStatus {
+    requestId: string;
+    /** True once the clip finished playing (or looped); false on any refusal/error. */
+    ok: boolean;
+    /** Short reason when !ok (e.g. "no speaker is listening"); absent on success. */
+    error?: string;
+    /** Seconds of audio the robot actually played (0 on failure). */
+    durationS: number;
 }
 /** Self-contained named-navigation reply or lifecycle snapshot. */
 export interface NavigationStatus {
@@ -452,6 +474,7 @@ export declare class RemoteTeleop {
     private navigationStat;
     private navigationWaiters;
     private navigationGoalWaiters;
+    private soundWaiters;
     private navigationFinished;
     private mapFetch;
     private mapCache;
@@ -487,6 +510,20 @@ export declare class RemoteTeleop {
     private requestUuid;
     private unreachableNavigation;
     private unreachableSensorStream;
+    /**
+     * Play one of the operator's uploaded sound clips out of the robot's speaker
+     * (soundboard Phase 2). `url` is a fetchable (presigned) download URL for the
+     * clip — the robot fetches and decodes it; the gateway never sees the bytes.
+     * `gain` is an output level in [0,1] (the robot also hard-caps it).
+     *
+     * Resolves when the robot reports the clip finished (`ok`) or refused it
+     * (`ok:false`, `error`). A new call PREEMPTS a clip still playing. Needs the
+     * `play_sound` capability — gate the UI on supportsCapability(info,
+     * "play_sound").
+     */
+    playSound(url: string, soundId?: string, gain?: number, opts?: {
+        timeoutMs?: number;
+    }): Promise<SoundStatus>;
     private navigationRequest;
     listWaypoints(opts?: {
         timeoutMs?: number;
@@ -605,12 +642,12 @@ export declare class RemoteTeleop {
     /**
      * Mirror a diagnostic line into the ROBOT's journal.
      *
-     * Debug facility, not a product surface. The VR client's own log panel is
-     * invisible while an immersive session is running, so reading it means taking
-     * the headset off — which turned every axis/sign iteration into a multi-minute
-     * round trip. This puts the same line where `journalctl -u nori-gateway -f`
-     * can see it. The robot caps length and rate, ignores it entirely on older
-     * builds, and can never act on it.
+     * Debug facility, not a product surface, and NOT in nori-protocol. The VR client's own
+     * log panel is invisible while an immersive session is running, so this was meant to put
+     * the same line where `journalctl -u nori-gateway -f` can see it. As of 2026-12 NO robot
+     * handles `client_log`: the A3 gateway drops it and the L2 bridge has no handler, so the
+     * line goes nowhere. Harmless (fire-and-forget, never acted on); kept for the VR debug
+     * call sites until a robot implements it.
      */
     clientLog(text: string): void;
     setArmed(on: boolean): void;
@@ -684,6 +721,7 @@ export declare class RemoteTeleop {
     private ingestDaemonStatus;
     daemonStatus(): DaemonStatus | null;
     private ingestPolicyStream;
+    private ingestSoundStatus;
     private ingestNavigationStatus;
     private parseWaypoint;
     private ingestNavigationMap;
